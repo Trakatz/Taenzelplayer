@@ -2,6 +2,7 @@
 //! Tänzelplayer - Musikplayer im TUI-Stil: feste Quellen und eigene YouTube-Links.
 
 mod app;
+mod art;
 mod covers;
 mod download;
 mod drive;

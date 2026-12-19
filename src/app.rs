@@ -11,7 +11,7 @@ use crate::player::{Cmd, Item, Player, State};
 use crate::script::{Script, Step};
 use crate::settings::{data_dir, music_dir, write_atomic, Settings};
 use crate::sources::{self, Source};
-use crate::theme::{themes, Theme};
+use crate::theme::{mix, themes, Theme};
 use crate::viz::Viz;
 use crate::youtube;
 use egui::{Color32, Event, FontId, Id, Key, Modifiers, Pos2, Sense, TextureHandle, TextureOptions, ViewportCommand};
@@ -196,8 +196,8 @@ pub struct App {
     closing: bool,
 }
 
-fn noise(ctx: &egui::Context) -> TextureHandle {
-    // dunkelblaue Struktur wie der Hintergrund der Seite
+/// Hintergrundkachel in den Farben des Themes: gewebte Struktur, bei Mond und Sonne mit Sternen.
+fn tile(ctx: &egui::Context, th: &Theme) -> TextureHandle {
     let n = 64;
     let mut s: u32 = 0x68686;
     let px = (0..n * n)
@@ -205,9 +205,9 @@ fn noise(ctx: &egui::Context) -> TextureHandle {
             s ^= s << 13;
             s ^= s >> 17;
             s ^= s << 5;
-            let weave = if (i % n / 2 + i / n / 2) % 2 == 0 { 8 } else { 0 };
-            let v = (s % 26) as u8;
-            Color32::from_rgb(5 + v / 4, 5 + v / 5, 34 + v + weave)
+            let weave = if (i % n / 2 + i / n / 2) % 2 == 0 { 0.03 } else { 0.0 };
+            let star = if th.sky && (s >> 8) % 700 == 0 { 0.35 } else { 0.0 };
+            mix(th.bg, if star > 0.0 { th.accent } else { th.border_glow() }, (s % 26) as f32 / 26.0 * 0.08 + weave + star)
         })
         .collect();
     ctx.load_texture("tile", egui::ColorImage { size: [n, n], pixels: px }, TextureOptions::NEAREST_REPEAT)
@@ -225,7 +225,6 @@ impl App {
         let (tx, net) = channel();
         let mut app = App {
             saved: String::new(),
-            th,
             lib: Arc::default(),
             raw: Vec::new(),
             by_id: HashMap::new(),
@@ -268,7 +267,8 @@ impl App {
             now: 0.0,
             fit: HashMap::new(),
             fit_size: 0.0,
-            tile: noise(ctx),
+            tile: tile(ctx, &th),
+            th,
             theme_sent: None,
             speed: (Instant::now(), 0, 0.0),
             script: Script::from_env(),
@@ -608,6 +608,7 @@ impl App {
     fn set_theme(&mut self, name: &str) {
         if let Some(t) = themes().into_iter().find(|t| t.name == name) {
             self.set.theme = t.name.into();
+            self.tile = tile(&self.ctx, &t);
             self.th = t;
         }
     }

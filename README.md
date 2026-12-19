@@ -22,7 +22,7 @@ Für YouTube holt der Player beim ersten Mal [yt-dlp](https://github.com/yt-dlp/
 
 - Lädt Ordner, Titel und Logos im Hintergrund nach `Musik\` (neben der .exe). Was du abspielst, kommt zuerst dran.
 - Danach läuft alles offline. Beim Start wird nachgesehen, ob es bei den Quellen Neues gibt.
-- 10 Themes (`T`), Standard ist **Tänzelcore**.
+- 17 Themes (`T`), Standard ist **Tänzelcore**. Im selben Stil: Mond & Sonne (neongrün, mit dreibeiniger Sonne), Moos & Efeu, Hexennacht, Gelbes Tape, Karlo Bonkel, Brabant, Kopierer.
 - Einstellungen und Ordnerliste liegen in `data\`. Der Ordner ist portabel.
 
 ## Tasten

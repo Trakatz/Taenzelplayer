@@ -1,6 +1,7 @@
 //! Das Zeichenraster aus dem KavIDE-TUI: alles wird Zelle für Zelle in einer Monospace-Schrift
 //! gezeichnet, Rahmen und Blöcke exakt auf dem Raster. Dazu kommen Bilder und große Schrift.
 
+use crate::art::{self, Art};
 use egui::text::{LayoutJob, TextFormat};
 use egui::{Align2, Color32, FontFamily, FontId, Pos2, Rect, Shape, TextureId, Vec2};
 use std::collections::HashMap;
@@ -9,6 +10,8 @@ pub const PLAY: char = '\u{e000}';
 pub const PAUSE: char = '\u{e001}';
 pub const NEXT: char = '\u{e002}';
 pub const PREV: char = '\u{e003}';
+pub const MOON: char = '\u{e004}';
+pub const SUN: char = '\u{e005}';
 
 #[derive(Clone, Copy, PartialEq)]
 pub struct Cell {
@@ -55,12 +58,20 @@ pub struct Big {
     pub center: bool,
 }
 
+/// Mond oder Sonne in einem Bereich.
+pub struct Figure {
+    pub area: Area,
+    pub art: Art,
+    pub ink: Color32,
+}
+
 pub struct Grid {
     pub cols: usize,
     pub rows: usize,
     pub cells: Vec<Cell>,
     pub images: Vec<Img>,
     pub bigs: Vec<Big>,
+    pub figures: Vec<Figure>,
     /// Popups verdecken Bilder und große Schrift darunter.
     popup: Option<Area>,
 }
@@ -82,7 +93,7 @@ pub struct Paint<'a> {
 
 impl Grid {
     pub fn new(cols: usize, rows: usize, fg: Color32, bg: Color32) -> Grid {
-        Grid { cols, rows, cells: vec![Cell { ch: ' ', fg, bg }; cols * rows], images: Vec::new(), bigs: Vec::new(), popup: None }
+        Grid { cols, rows, cells: vec![Cell { ch: ' ', fg, bg }; cols * rows], images: Vec::new(), bigs: Vec::new(), figures: Vec::new(), popup: None }
     }
 
     pub fn set(&mut self, x: usize, y: usize, ch: char, fg: Color32, bg: Option<Color32>) {
@@ -226,13 +237,18 @@ impl Grid {
             }
             p.image(i.tex, q, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
         }
+        let dark = o.base.r() as u32 + o.base.g() as u32 + (o.base.b() as u32) < 384;
         for b in self.bigs.iter().filter(|b| !hidden(&b.area)) {
-            paint_big(p, rect(&b.area), b, &o.font);
+            paint_big(p, rect(&b.area), b, &o.font, dark);
+        }
+        for f in self.figures.iter().filter(|f| !hidden(&f.area)) {
+            let r = rect(&f.area);
+            art::draw(p, r.center(), r.width().min(r.height()) * 0.45, f.art, f.ink, o.base);
         }
     }
 }
 
-fn paint_big(p: &egui::Painter, r: Rect, b: &Big, font: &FontId) {
+fn paint_big(p: &egui::Painter, r: Rect, b: &Big, font: &FontId, shadow: bool) {
     let family = if b.fraktur { FontFamily::Name("fraktur".into()) } else { font.family.clone() };
     let job = |size: f32| {
         let mut j = LayoutJob::default();
@@ -250,7 +266,7 @@ fn paint_big(p: &egui::Painter, r: Rect, b: &Big, font: &FontId) {
     }
     let x = if b.center { r.center().x - g.size().x / 2.0 } else { r.left() };
     let pos = Pos2::new(x, r.center().y - g.size().y / 2.0);
-    if b.fraktur {
+    if b.fraktur && shadow {
         p.galley_with_override_text_color(pos + Vec2::new(3.0, 3.0), g.clone(), Color32::from_black_alpha(200));
     }
     p.galley(pos, g, Color32::WHITE);
@@ -312,6 +328,8 @@ fn draw_box_char(p: &egui::Painter, r: Rect, c: char, col: Color32) -> bool {
             let k = [0.25, 0.5, 0.75][(c as u32 - 0x2591) as usize];
             p.rect_filled(r, 0.0, col.gamma_multiply(k));
         }
+        MOON => art::draw(p, r.center(), r.height() * 0.42, Art::Moon, col, col),
+        SUN => art::draw(p, r.center(), r.height() * 0.46, Art::Sun(0.0), col, col),
         PLAY | PAUSE | NEXT | PREV => {
             // etwas größer als eine Zelle, quadratisch um die Mitte
             let s = (r.height() * 0.28).round();

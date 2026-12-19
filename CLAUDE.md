@@ -33,7 +33,8 @@ $env:Path = "$env:USERPROFILE\scoop\apps\mingw\current\bin;$env:Path"; $env:CARG
 | `src/app.rs` | Zustand, Tastatur, Maus, Aktionen |
 | `src/app/draw.rs` | alle Bildschirme und Popups |
 | `src/grid.rs` | Zellenraster, Rahmen- und Blockzeichen, Bilder, große Schrift, LSD-Effekt |
-| `src/theme.rs` | Themes; `party: true` schaltet Fraktur, Regenbogen und Muster ein |
+| `src/theme.rs` | Themes; `party()` legt eins im Tänzelcore-Stil an (Fraktur, Verläufe, Muster), `sky` darin bringt Mond und Sonne. Ein Test prüft die Lesbarkeit |
+| `src/art.rs` | Mond und dreibeinige Sonne als Vektorformen. Bewusst ein lachendes Gesicht mit Beinen, keine Schwarze Sonne |
 | `src/sources.rs` | feste Quellen (`BUILTIN`) und eigene Links; neue feste Quelle = eine Zeile dort |
 | `src/youtube.rs` | Links prüfen, yt-dlp/Deno einrichten und aufrufen, Vorschaubilder |
 | `src/drive.rs` | liest den Drive-Ordner; `ROOT` ist die Ordner-ID |

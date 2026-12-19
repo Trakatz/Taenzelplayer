@@ -2,8 +2,9 @@
 
 use super::*;
 use crate::download::St;
-use crate::grid::{Big, Img, NEXT, PAUSE, PLAY, PREV};
-use crate::theme::{mix, rainbow, wave};
+use crate::art::Art;
+use crate::grid::{Big, Figure, Img, MOON, NEXT, PAUSE, PLAY, PREV, SUN};
+use crate::theme::mix;
 
 const LOGO: [&str; 5] = [
     "████████  █    █  ██   ██  ██████  ██████  ██    ",
@@ -14,6 +15,8 @@ const LOGO: [&str; 5] = [
 ];
 
 const PATTERN: [char; 6] = ['▞', '▞', '▓', '▒', '░', ' '];
+/// Band mit Mond und Sonne; die zwei brauchen links und rechts Platz.
+const SKY: [char; 20] = ['▞', '▞', '▓', '▒', '░', ' ', ' ', MOON, ' ', ' ', '░', '▒', '▓', '▞', '▞', ' ', ' ', SUN, ' ', ' '];
 
 fn time(s: f64) -> String {
     let s = s.max(0.0) as u64;
@@ -61,12 +64,14 @@ impl App {
 
     // ------------------------------------------------------------------ Bausteine
 
-    /// Laufendes ▞▞▓▒░-Band (nur Tänzelcore), sonst eine dünne Linie.
+    /// Laufendes ▞▞▓▒░-Band (Tänzelcore-Themes), sonst eine dünne Linie.
     fn band(&self, g: &mut Grid, y: usize) {
         for x in 0..g.cols {
             if self.th.party {
-                let i = (x as f64 + self.now * 4.0) as usize % PATTERN.len();
-                g.set(x, y, PATTERN[i], mix(self.th.accent, self.th.bg, 0.25), None);
+                let band: &[char] = if self.th.sky { &SKY } else { &PATTERN };
+                let c = band[(x as f64 + self.now * 4.0) as usize % band.len()];
+                let col = if matches!(c, MOON | SUN) { self.th.accent2 } else { mix(self.th.accent, self.th.bg, 0.25) };
+                g.set(x, y, c, col, None);
             } else {
                 g.set(x, y, '─', self.th.border, None);
             }
@@ -93,7 +98,7 @@ impl App {
         let e = g.put(x, y, s, plain, None, max);
         if self.th.party {
             for (i, xx) in (x..e).enumerate() {
-                g.cells[y * g.cols + xx].fg = wave(self.now / 2.0 - i as f64 * 0.05);
+                g.cells[y * g.cols + xx].fg = self.th.wave(self.now / 2.0 - i as f64 * 0.05);
             }
         }
         e
@@ -105,7 +110,7 @@ impl App {
             g.put(x, a.y, text, self.th.accent, None, a.x + a.w);
             return;
         }
-        let colors = if self.th.party { (0..text.chars().count().max(1)).map(|i| rainbow(self.now / 5.0 + i as f64 * 0.02)).collect() } else { vec![self.th.accent] };
+        let colors = if self.th.party { (0..text.chars().count().max(1)).map(|i| self.th.glow(self.now / 5.0 + i as f64 * 0.02)).collect() } else { vec![self.th.accent] };
         g.bigs.push(Big { area: a, text: text.into(), colors, fraktur: self.th.party, center });
     }
 
@@ -303,7 +308,7 @@ impl App {
         let done = (frac.clamp(0.0, 1.0) * bw as f32) as usize;
         for i in 0..bw {
             let on = i < done;
-            let col = if load.is_some() { th.warn } else if th.party { rainbow(self.now / 6.0 + i as f64 / bw as f64) } else { th.accent };
+            let col = if load.is_some() { th.warn } else if th.party { self.th.glow(self.now / 6.0 + i as f64 / bw as f64) } else { th.accent };
             let c = match (on, th.party) {
                 (true, true) => PATTERN[..3][(i as f64 + 99.0 - self.now * if self.st.playing { 3.0 } else { 0.0 }).rem_euclid(3.0) as usize],
                 (true, false) => '━',
@@ -340,7 +345,7 @@ impl App {
     }
 
     fn bar_color(&self, x: f32, y: f32) -> Color32 {
-        if self.th.party { rainbow(x as f64 * 0.9 + self.now / 8.0) } else { mix(self.th.accent, self.th.accent2, y) }
+        if self.th.party { self.th.glow(x as f64 * 0.9 + self.now / 8.0) } else { mix(self.th.accent, self.th.accent2, y) }
     }
 
     // ------------------------------------------------------------------ Start
@@ -350,7 +355,15 @@ impl App {
         let mut y = b.y + 1;
         let lw = LOGO[0].chars().count();
         if b.h >= 24 && b.w > lw + 4 {
-            if th.party {
+            if th.sky && b.w >= 90 {
+                // Mond links, Sonne rechts, dazwischen der Name
+                let h = if b.h >= 32 { 7 } else { 5 };
+                let (w, mid) = (square_cols(h, ratio), b.x + b.w / 2);
+                self.headline(g, Area::new(mid - 25, y + (h - 5) / 2, 50, 5), "Tänzelplayer", true);
+                g.figures.push(Figure { area: Area::new(mid - 27 - w, y, w, h), art: Art::Moon, ink: th.glow(self.now / 9.0) });
+                g.figures.push(Figure { area: Area::new(mid + 27, y, w, h), art: Art::Sun((self.now / 12.0).fract() as f32), ink: th.glow(self.now / 9.0 + 0.3) });
+                y += h - 5;
+            } else if th.party {
                 self.headline(g, Area::new(b.x + 2, y, b.w - 4, 5), "☽ ⛧  Tänzelplayer  ⛧ ☾", true);
             } else {
                 for (i, l) in LOGO.iter().enumerate() {
@@ -669,7 +682,7 @@ impl App {
         let w = max.saturating_sub(x + 10);
         let done = if c.total > 0 { w * c.done / c.total } else { 0 };
         for i in 0..w {
-            let col = if th.party { rainbow(i as f64 / w as f64 + self.now / 6.0) } else { mix(th.accent, th.accent2, i as f32 / w as f32) };
+            let col = if th.party { self.th.glow(i as f64 / w as f64 + self.now / 6.0) } else { mix(th.accent, th.accent2, i as f32 / w as f32) };
             g.set(x + i, y, if i < done { '▓' } else { '░' }, if i < done { col } else { th.dim }, None);
         }
         g.put_right(max, y, &format!("{}/{}", c.done, c.total), th.fg);
@@ -767,12 +780,15 @@ impl App {
         let th = self.th.clone();
         let all = themes();
         self.hits.push((Area::new(0, 0, g.cols, g.rows), Hit::ClosePopup));
-        let (w, h) = (42.min(g.cols - 2), all.len() + 4);
+        let (w, h) = (42.min(g.cols - 2), (all.len() + 4).min(g.rows));
+        // in kleinen Fenstern scrollt die Liste
+        let room = h - 4;
+        let top = (sel + 1).saturating_sub(room);
         let a = Area::new((g.cols - w) / 2, g.rows.saturating_sub(h) / 2, w, h);
         g.popup(a, "Theme", th.accent, th.accent, th.panel, th.party);
         self.hits.push((a, Hit::Popup));
-        for (j, t) in all.iter().enumerate() {
-            let r = Area::new(a.x + 1, a.y + 2 + j, w - 2, 1);
+        for (j, t) in all.iter().enumerate().skip(top).take(room) {
+            let r = Area::new(a.x + 1, a.y + 2 + j - top, w - 2, 1);
             if j == sel {
                 g.fill(r, th.sel);
             }
