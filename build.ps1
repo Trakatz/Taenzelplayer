@@ -7,5 +7,9 @@ $env:Path = "$env:USERPROFILE\.cargo\bin;$env:USERPROFILE\scoop\apps\mingw\curre
 $env:CARGO_TARGET_DIR = "$env:USERPROFILE\.cargo\target-taenzelplayer"
 cargo build --release
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+# Läuft der Player gerade, lässt sich die .exe nicht überschreiben, aber umbenennen.
+Remove-Item Taenzelplayer.alt -Force -ErrorAction SilentlyContinue
+if (Test-Path Taenzelplayer.exe) { Move-Item Taenzelplayer.exe Taenzelplayer.alt -Force }
 Copy-Item "$env:CARGO_TARGET_DIR\release\taenzelplayer.exe" Taenzelplayer.exe -Force
+Remove-Item Taenzelplayer.alt -Force -ErrorAction SilentlyContinue
 Write-Host "Fertig: Taenzelplayer.exe"
