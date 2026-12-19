@@ -23,6 +23,8 @@ pub struct Settings {
     pub own_sources: Vec<String>,
     /// Abgeschaltete Quellen.
     pub sources_off: BTreeSet<String>,
+    /// Diese Version nicht mehr anbieten.
+    pub skip_version: String,
     pub last_track: String,
     pub last_pos: f64,
     pub window: Option<(f32, f32)>,
@@ -41,6 +43,7 @@ impl Default for Settings {
             hidden: BTreeSet::new(),
             own_sources: Vec::new(),
             sources_off: BTreeSet::new(),
+            skip_version: String::new(),
             last_track: String::new(),
             last_pos: 0.0,
             window: None,

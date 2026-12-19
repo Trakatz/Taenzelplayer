@@ -43,7 +43,7 @@ impl App {
         self.draw_bar(g);
         // Zeile unter der Maus hervorheben
         if let Some((a, h)) = self.hover.and_then(|c| self.hit(c)) {
-            let ok = !matches!(h, Hit::Popup | Hit::Cover | Hit::Seek | Hit::Vol) && (self.popup.is_none() || matches!(h, Hit::Theme(_)));
+            let ok = !matches!(h, Hit::Popup | Hit::Cover | Hit::Seek | Hit::Vol) && (self.popup.is_none() || matches!(h, Hit::Theme(_) | Hit::Press(_)));
             if ok {
                 for y in a.y..(a.y + a.h).min(g.rows) {
                     for x in a.x..(a.x + a.w).min(g.cols) {
@@ -58,6 +58,7 @@ impl App {
         match &self.popup {
             Some(Popup::Theme(i, _)) => self.draw_themes(g, *i),
             Some(Popup::Help) => self.draw_help(g),
+            Some(Popup::Update(r, up)) => self.draw_update(g, r.clone(), up.clone()),
             None => {}
         }
     }
@@ -330,13 +331,14 @@ impl App {
         let hint = match self.screen {
             Screen::Sources if self.typing => "YouTube-Link mit Strg+V einfügen · Enter hinzufügen · Esc löschen/zurück",
             Screen::Sources => "W/S bewegen · Enter an/aus · Tab neuer Link · X entfernen · R neu lesen · Esc zurück",
-            _ if self.typing => "tippen zum Suchen · Enter/↓ zu den Treffern · Esc löschen/zurück",
+            _ if self.typing => if self.online { "tippen · Enter sucht auf YouTube · Tab eigene Bibliothek · Esc löschen/zurück" } else { "tippen zum Suchen · Enter/↓ zu den Treffern · Tab auf YouTube suchen · Esc löschen/zurück" },
             Screen::Home if self.menu_focus => "W/S bewegen · Enter wählen · Tab/D Projekte · Leertaste Pause · H Hilfe",
             Screen::Home => "W/S bewegen · Enter öffnen · Tab/A Menü · / Suche · T Themes · Leertaste Pause · H Hilfe",
             Screen::Project if self.track_focus => "W/S bewegen · Enter abspielen · A/Esc Alben · Leertaste Pause · N/P weiter/zurück · ,/. spulen · H Hilfe",
             Screen::Project => "W/S bewegen · Enter Album abspielen · D Titel · A/Esc zurück · X ausblenden · H Hilfe",
             Screen::Now => "W/S Warteschlange · Enter springen · D zum Album · L LSD · C Cover · Esc zurück · H Hilfe",
-            Screen::Search => "W/S bewegen · Enter abspielen/öffnen · / neu suchen · Esc zurück",
+            Screen::Search if self.online => "W/S bewegen · Enter anhören · D dauerhaft aufnehmen · / neu suchen · Esc zurück",
+            Screen::Search => "W/S bewegen · Enter abspielen/öffnen · Tab YouTube · / neu suchen · Esc zurück",
             Screen::Downloads => "Enter anhalten/fortsetzen · R Fehler wiederholen · O Ordner öffnen · Esc zurück",
         };
         let v = format!("v{} ", env!("CARGO_PKG_VERSION"));
@@ -617,6 +619,14 @@ impl App {
         let lib = self.lib.clone();
         let a = Area::new(2, b.y + 1, b.w - 4, 3);
         self.panel(g, a, "Suche", self.typing);
+        // rechts im Rahmen: wo gesucht wird
+        let mut sx = a.x + a.w - 25;
+        for (s, online) in [(" Bibliothek ", false), (" YouTube ", true)] {
+            let on = self.online == online;
+            let e = g.put(sx, a.y, s, if on { th.bg } else { th.dim }, Some(if on { th.accent } else { th.bg }), a.x + a.w - 1);
+            self.hits.push((Area::new(sx, a.y, e - sx, 1), Hit::Scope(online)));
+            sx = e + 1;
+        }
         let e = g.put(a.x + 2, a.y + 1, &self.query, th.fg, None, a.x + a.w - 4);
         if self.typing {
             g.set(e, a.y + 1, '█', th.accent, None);
@@ -624,6 +634,10 @@ impl App {
             g.put(a.x + 2, a.y + 1, "/ drücken und tippen", th.dim, None, a.x + a.w);
         }
         let f = Area::new(2, a.y + 4, b.w - 4, b.h.saturating_sub(6));
+        if self.online {
+            self.draw_videos(g, f);
+            return;
+        }
         self.panel(g, f, &count(self.found.len(), "Treffer", "Treffer"), !self.typing);
         if self.found.is_empty() {
             let s = if self.query.is_empty() { "Titel, Alben und Projekte – z. B. \"tanzel\", \"peter\" oder \"ruprecht acid\"" } else { "Nichts gefunden." };
@@ -655,6 +669,55 @@ impl App {
             self.hits.push((ar, Hit::Result(j)));
         }
         self.scrollbar(g, f, self.results.top, room, self.found.len());
+    }
+
+    fn draw_videos(&mut self, g: &mut Grid, f: Area) {
+        let th = self.th.clone();
+        let title = if self.videos.is_empty() { "YouTube".into() } else { format!("{} für \"{}\"", count(self.videos.len(), "Treffer", "Treffer"), self.asked) };
+        self.panel(g, f, &title, !self.typing);
+        if self.videos.is_empty() {
+            let (s, col) = match &self.asking {
+                Src::Busy(s) => (Some(youtube::status()).filter(|t| !t.is_empty()).unwrap_or(format!("{s} …")), th.warn),
+                Src::Err(e) => (format!("Suche gescheitert: {e}"), th.err),
+                Src::Ok if self.asked.is_empty() => ("Suchwort eintippen und Enter, z. B. \"kellersynth\". Ein Link geht auch.".into(), th.dim),
+                Src::Ok => ("Nichts gefunden.".into(), th.dim),
+            };
+            g.put(f.x + 3, f.y + 2, &s, col, None, f.x + f.w - 2);
+            return;
+        }
+        let room = f.h.saturating_sub(2) / 2;
+        self.video.fit(self.videos.len(), room);
+        let playing = self.st.current().map(|c| c.id.clone());
+        let shown: Vec<(usize, Video)> = self.videos.iter().cloned().enumerate().skip(self.video.top).take(room).collect();
+        for (j, v) in shown {
+            let r = Area::new(f.x + 2, f.y + 1 + (j - self.video.top) * 2, f.w.saturating_sub(4), 2);
+            if j == self.video.sel {
+                self.row_bg(g, r, !self.typing);
+            }
+            self.hits.push((r, Hit::Video(j)));
+            let max = r.x + r.w - 1;
+            let has = self.has_video(&v);
+            let bx = g.put_right(max, r.y, if has { "✓ dabei" } else { "+ dazu" }, if has { th.ok } else { th.accent2 });
+            if !has {
+                self.hits.push((Area::new(bx, r.y, max - bx, 1), Hit::Add(j)));
+            }
+            let dx = g.put_right(max.saturating_sub(9), r.y, &time(v.secs), th.dim);
+            let name = library::display(&v.title);
+            if playing.as_deref() == Some(v.key().as_str()) {
+                g.set(r.x + 2, r.y, if self.st.playing { PLAY } else { PAUSE }, th.accent, None);
+                self.wavy(g, r.x + 4, r.y, &name, th.accent, dx.saturating_sub(1));
+            } else {
+                g.put(r.x + 2, r.y, &name, th.fg, None, dx.saturating_sub(1));
+            }
+            let views = match v.views {
+                0 => String::new(),
+                n if n < 1000 => format!(" · {n} Aufrufe"),
+                n if n < 1_000_000 => format!(" · {} Tsd. Aufrufe", n / 1000),
+                n => format!(" · {:.1} Mio. Aufrufe", n as f64 / 1e6).replace('.', ",").replace("Mio,", "Mio."),
+            };
+            g.put(r.x + 2, r.y + 1, &format!("{}{views}", library::display(&v.channel)), th.dim, None, max);
+        }
+        self.scrollbar(g, f, self.video.top, room, self.videos.len());
     }
 
     // ------------------------------------------------------------------ Downloads
@@ -803,9 +866,54 @@ impl App {
         g.put(a.x + 2, a.y + h - 1, " W/S · Enter · Esc ", th.dim, None, a.x + w - 1);
     }
 
+    fn draw_update(&mut self, g: &mut Grid, r: Release, up: Up) {
+        let th = self.th.clone();
+        self.hits.push((Area::new(0, 0, g.cols, g.rows), Hit::ClosePopup));
+        let w = 72.min(g.cols - 2);
+        let mut lines: Vec<(String, Color32)> = Vec::new();
+        for (l, head) in update::note_lines(&r.notes) {
+            lines.extend(wrap(&l, w - 8, 9).into_iter().map(|s| (s, if head { th.accent2 } else { th.fg })));
+        }
+        let room = g.rows.saturating_sub(9).min(18);
+        if lines.len() > room {
+            lines.truncate(room.saturating_sub(1));
+            lines.push(("…".into(), th.dim));
+        }
+        let h = (lines.len() + 8).min(g.rows);
+        let a = Area::new((g.cols - w) / 2, (g.rows - h) / 2, w, h);
+        g.popup(a, &format!("Version {} ist da", r.version), th.accent, th.accent, th.panel, th.party);
+        self.hits.push((a, Hit::Popup));
+        let (x, max) = (a.x + 4, a.x + w - 3);
+        g.put(x, a.y + 2, &format!("Du hast {}. Musik und Einstellungen bleiben.", update::current()), th.dim, None, max);
+        for (i, (s, c)) in lines.iter().enumerate() {
+            g.put(x, a.y + 4 + i, s, *c, None, max);
+        }
+        let y = a.y + h - 3;
+        let keys: &[(&str, K)] = match &up {
+            Up::Ask => &[("Enter aktualisieren", K::Enter), ("Esc später", K::Esc), ("U überspringen", K::Ch('u'))],
+            Up::Loading => &[],
+            Up::Ready => &[("Enter neu starten", K::Enter), ("Esc später", K::Esc)],
+            Up::Failed(_) => &[("Enter nochmal", K::Enter), ("Esc schließen", K::Esc)],
+        };
+        let (s, c) = match &up {
+            Up::Ask => (format!("Download {:.1} MB", r.size as f64 / 1048576.0), th.dim),
+            Up::Loading => (format!("lade {} …", youtube::status()), th.warn),
+            Up::Ready => ("Fertig. Nach dem Neustart läuft die neue Version.".into(), th.ok),
+            Up::Failed(e) => (e.clone(), th.err),
+        };
+        g.put(x, y, &s, c, None, max);
+        let mut kx = x;
+        for (i, (s, k)) in keys.iter().enumerate() {
+            let s = format!(" {s} ");
+            let e = g.put(kx, y + 1, &s, if i == 0 { th.bg } else { th.fg }, Some(if i == 0 { th.accent } else { th.sel }), max);
+            self.hits.push((Area::new(kx, y + 1, e - kx, 1), Hit::Press(*k)));
+            kx = e + 2;
+        }
+    }
+
     fn draw_help(&mut self, g: &mut Grid) {
         let th = self.th.clone();
-        const KEYS: [(&str, &str); 23] = [
+        const KEYS: [(&str, &str); 25] = [
             ("W/S  ↑/↓  J/K", "bewegen"),
             ("A/D  ←/→  Tab", "Bereich wechseln"),
             ("Enter  E", "öffnen / abspielen"),
@@ -818,6 +926,7 @@ impl App {
             ("Z  R", "Zufall / Wiederholung"),
             ("", ""),
             ("/  Strg+F", "Suche"),
+            ("Y", "auf YouTube suchen"),
             ("V", "läuft gerade + Spektrum"),
             ("U", "Quellen: eigene YouTube-Links"),
             ("G", "Downloads"),
@@ -828,6 +937,7 @@ impl App {
             ("Strg + / - / 0", "Schriftgröße"),
             ("F11", "Vollbild"),
             ("L", "LSD"),
+            ("I", "nach Updates suchen"),
             ("Q", "beenden"),
         ];
         self.hits.push((Area::new(0, 0, g.cols, g.rows), Hit::ClosePopup));

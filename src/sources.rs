@@ -13,6 +13,10 @@ pub const BUILTIN: [(&str, &str); 2] = [
     (ARCHIVE, "Sigfrid68686-Archiv"),
 ];
 
+/// Was man aus der YouTube-Suche angehört hat (steht nicht in der Quellenliste).
+pub const SEARCH: &str = "suche";
+pub const SEARCH_NAME: &str = "YouTube-Suche";
+
 pub struct Source {
     pub url: String,
     /// Leer bei eigenen Links, der Name ergibt sich dann aus dem Inhalt.

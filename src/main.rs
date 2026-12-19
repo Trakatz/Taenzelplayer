@@ -15,6 +15,7 @@ mod script;
 mod settings;
 mod sources;
 mod theme;
+mod update;
 mod viz;
 mod youtube;
 
@@ -34,6 +35,7 @@ fn main() -> eframe::Result<()> {
         }
         _ => {}
     }
+    update::cleanup();
     let settings = settings::Settings::load();
     let (w, h) = settings.window.filter(|(w, h)| *w >= 640.0 && *h >= 400.0).unwrap_or((1240.0, 800.0));
     let n = 64;

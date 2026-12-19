@@ -195,6 +195,8 @@ pub fn build(raw: &[RawFolder]) -> Library {
     for f in raw {
         let fixed = f.project.as_ref().map(|p| (display(p), f.path.last().map(|a| display(a)).unwrap_or_default()));
         let youtube = fixed.is_some();
+        // bei YouTube steht der Kanal bzw. Künstler an zweiter Stelle im Pfad
+        let owner = f.path.get(1).map(|o| display(o)).unwrap_or_default();
         let found = || {
             let top = display(f.path.first()?);
             split.get(tops.iter().position(|t| *t == top)?).cloned()
@@ -204,7 +206,7 @@ pub fn build(raw: &[RawFolder]) -> Library {
             lib.projects.push(Project { name: pname.clone(), albums: Vec::new() });
             lib.projects.len() - 1
         });
-        let (mut title, mut year, mut note) = if youtube { (aname.clone(), String::new(), String::new()) } else { split_year(aname) };
+        let (mut title, mut year, mut note) = if youtube { (if f.source == crate::sources::SEARCH { owner.clone() } else { aname.clone() }, String::new(), String::new()) } else { split_year(aname) };
         if !youtube && f.path.len() > 1 {
             let sub = display(f.path.last().unwrap());
             let own = strip_project(&sub, pname);
@@ -247,7 +249,7 @@ pub fn build(raw: &[RawFolder]) -> Library {
             } else if let Some(id) = file.id.strip_prefix("yt:") {
                 // keine Nummern abtrennen und keine Endung suchen: es ist ein Videotitel
                 let name = display(&file.name);
-                let t = strip_project(&name, pname).to_string();
+                let t = strip_project(&name, &owner).to_string();
                 tracks.push(Track {
                     id: file.id.clone(),
                     key: format!("{} {} {}", fold(&t), fold(pname), fold(&title)),
@@ -297,7 +299,7 @@ pub fn build(raw: &[RawFolder]) -> Library {
     }
     // die Hausband zuerst, dann alphabetisch, "Unreleased" ans Ende
     let mut order: Vec<usize> = (0..lib.projects.len()).filter(|i| !lib.projects[*i].albums.is_empty()).collect();
-    order.sort_by_key(|i| (lib.projects[*i].name != crate::sources::BUILTIN[0].1, lib.projects[*i].name == "Unreleased", fold(&lib.projects[*i].name)));
+    order.sort_by_key(|i| (lib.projects[*i].name != crate::sources::BUILTIN[0].1, matches!(lib.projects[*i].name.as_str(), "Unreleased" | crate::sources::SEARCH_NAME), fold(&lib.projects[*i].name)));
     let projects: Vec<Project> = order.iter().map(|i| lib.projects[*i].clone()).collect();
     for t in lib.tracks.iter_mut() {
         t.project = order.iter().position(|i| *i == t.project).unwrap_or(0);

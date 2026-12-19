@@ -13,8 +13,9 @@ use crate::script::{Script, Step};
 use crate::settings::{data_dir, music_dir, write_atomic, Settings};
 use crate::sources::{self, Source};
 use crate::theme::{mix, themes, Theme};
+use crate::update::{self, Release};
 use crate::viz::Viz;
-use crate::youtube;
+use crate::youtube::{self, Video};
 use egui::{Color32, Event, FontId, Id, Key, Modifiers, Pos2, Sense, TextureHandle, TextureOptions, ViewportCommand};
 use std::collections::HashMap;
 use std::path::Path;
@@ -60,6 +61,11 @@ enum Hit {
     Album(usize),
     Track(usize),
     Result(usize),
+    /// Suchtreffer von YouTube und sein "+"
+    Video(usize),
+    Add(usize),
+    /// Suche umschalten: Bibliothek / YouTube
+    Scope(bool),
     Queue(usize),
     Theme(usize),
     Source(usize),
@@ -76,6 +82,8 @@ enum Hit {
     Now,
     Cover,
     ClosePopup,
+    /// Knopf im Update-Popup, steht für eine Taste
+    Press(K),
     Popup,
 }
 
@@ -89,6 +97,11 @@ enum Found {
 enum Net {
     Progress(String, String),
     Done(String, Result<Vec<RawFolder>, String>),
+    /// Treffer zu einer YouTube-Suche
+    Videos(String, Result<Vec<Video>, String>),
+    /// Ergebnis der Update-Suche; true = der Nutzer hat danach gefragt
+    Update(Result<Option<Release>, String>, bool),
+    Installed(Result<(), String>),
 }
 
 /// Zustand einer Quelle.
@@ -99,7 +112,17 @@ enum Src {
     Err(String),
 }
 
+/// Wie weit ein Update ist.
+#[derive(Clone, PartialEq)]
+enum Up {
+    Ask,
+    Loading,
+    Ready,
+    Failed(String),
+}
+
 enum Popup {
+    Update(Release, Up),
     /// Auswahl und das Theme von vorher (für Esc)
     Theme(usize, String),
     Help,
@@ -135,7 +158,7 @@ impl List {
     }
 }
 
-const MENU: [(&str, char); 9] = [("Weiterhören", ' '), ("Alles zufällig", 'z'), ("Suche", '/'), ("Läuft gerade", 'v'), ("Quellen / YouTube", 'u'), ("Downloads", 'g'), ("Themes", 't'), ("Hilfe", 'h'), ("Beenden", 'q')];
+const MENU: [(&str, char); 10] = [("Weiterhören", ' '), ("Alles zufällig", 'z'), ("Suche", '/'), ("YouTube-Suche", 'y'), ("Läuft gerade", 'v'), ("Quellen / YouTube", 'u'), ("Downloads", 'g'), ("Themes", 't'), ("Hilfe", 'h'), ("Beenden", 'q')];
 
 pub struct App {
     set: Settings,
@@ -174,6 +197,13 @@ pub struct App {
     query: String,
     typing: bool,
     found: Vec<Found>,
+    /// Suche auf YouTube statt in der Bibliothek
+    online: bool,
+    videos: Vec<Video>,
+    video: List,
+    /// Wonach zuletzt gesucht wurde, und wie es steht
+    asked: String,
+    asking: Src,
     show_hidden: bool,
     muted: Option<f32>,
     lsd: bool,
@@ -256,6 +286,11 @@ impl App {
             query: String::new(),
             typing: false,
             found: Vec::new(),
+            online: false,
+            videos: Vec::new(),
+            video: List::default(),
+            asked: String::new(),
+            asking: Src::Ok,
             show_hidden: false,
             muted: None,
             lsd: false,
@@ -291,7 +326,42 @@ impl App {
             app.rebuild();
         }
         app.sync_all();
+        // bei Tests nur, wenn es gerade um Updates geht
+        if app.script.is_none() || std::env::var_os("TAENZEL_VERSION").is_some() {
+            app.look_for_update(false);
+        }
         app
+    }
+
+    fn look_for_update(&self, asked: bool) {
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(Net::Update(update::check(), asked));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Enter im Update-Popup.
+    fn do_update(&mut self) {
+        let Some(Popup::Update(rel, up)) = &mut self.popup else { return };
+        match up {
+            Up::Ask | Up::Failed(_) => {
+                *up = Up::Loading;
+                let (rel, tx, ctx) = (rel.clone(), self.tx.clone(), self.ctx.clone());
+                std::thread::spawn(move || {
+                    let _ = tx.send(Net::Installed(update::install(&rel)));
+                    ctx.request_repaint();
+                });
+            }
+            Up::Loading => {}
+            Up::Ready => {
+                if let Err(e) = { self.set.last_pos = self.st.pos; self.set.save(); update::restart() } {
+                    *up = Up::Failed(e);
+                } else {
+                    self.quit();
+                }
+            }
+        }
     }
 
     fn all_sources(&self) -> Vec<Source> {
@@ -349,6 +419,7 @@ impl App {
         let Some(f) = self.raw.iter().find(|f| f.source == s.url) else { return s.url.clone() };
         let (p, a) = (f.project.clone().unwrap_or_default(), f.path.last().cloned().unwrap_or_default());
         let name = match f.files.first() {
+            Some(v) if s.url.contains("/watch?") && v.name.contains(&p) => v.name.clone(),
             Some(v) if s.url.contains("/watch?") => format!("{p} – {}", v.name),
             _ if s.url.contains("/playlist?") && p != a => format!("{p} – {a}"),
             _ => p,
@@ -421,7 +492,7 @@ impl App {
         let project = self.cur_project().map(|p| self.lib.projects[p].name.clone());
         let album = self.album_rows().get(self.albums.sel).copied().flatten().map(|a| self.lib.albums[a].key.clone());
         let track = self.track_rows().get(self.tracks.sel).map(|t| self.lib.tracks[*t].id.clone());
-        let on: Vec<RawFolder> = self.all_sources().iter().filter(|s| s.on).flat_map(|s| self.raw.iter().filter(|f| f.source == s.url).cloned()).collect();
+        let on: Vec<RawFolder> = self.all_sources().iter().filter(|s| s.on).flat_map(|s| self.raw.iter().filter(|f| f.source == s.url).cloned()).chain(self.raw.iter().filter(|f| f.source == sources::SEARCH).cloned()).collect();
         self.lib = Arc::new(library::build(&on));
         let i = self.vis_projects().iter().position(|p| Some(&self.lib.projects[*p].name) == project.as_ref());
         if i.is_none() && self.screen == Screen::Project {
@@ -463,6 +534,40 @@ impl App {
                         *x = Src::Busy(s);
                     }
                 }
+                Net::Update(r, asked) => match r {
+                    Ok(Some(rel)) if asked || rel.version != self.set.skip_version => {
+                        // niemanden beim Tippen unterbrechen
+                        if self.popup.is_none() && !self.typing {
+                            self.popup = Some(Popup::Update(rel, Up::Ask));
+                        } else {
+                            self.say(format!("Version {} ist da · I zeigt sie", rel.version));
+                        }
+                    }
+                    Ok(None) if asked => self.say(format!("Version {} ist die neueste", update::current())),
+                    Err(e) if asked => self.complain(format!("Update-Suche: {e}")),
+                    _ => {}
+                },
+                Net::Installed(r) => {
+                    if let Some(Popup::Update(_, up)) = &mut self.popup {
+                        *up = match r {
+                            Ok(()) => Up::Ready,
+                            Err(e) => Up::Failed(e),
+                        };
+                    }
+                }
+                Net::Videos(q, r) => {
+                    if q == self.asked {
+                        match r {
+                            Ok(v) => {
+                                self.typing &= v.is_empty() || self.query.trim() != q || self.screen != Screen::Search;
+                                self.videos = v;
+                                self.video = List::default();
+                                self.asking = Src::Ok;
+                            }
+                            Err(e) => self.asking = Src::Err(e),
+                        }
+                    }
+                }
                 Net::Done(url, r) => {
                     // inzwischen entfernt?
                     let Some(s) = self.all_sources().into_iter().find(|s| s.url == url) else { continue };
@@ -471,7 +576,9 @@ impl App {
                             self.src.insert(url.clone(), Src::Ok);
                             let old: Vec<RawFolder> = self.raw.iter().filter(|f| f.source == url).cloned().collect();
                             if new != old {
-                                self.raw.retain(|f| f.source != url);
+                                // was jetzt eine eigene Quelle hat, muss nicht mehr unter "YouTube-Suche" stehen
+                                let has = |id: &str| new.iter().flat_map(|f| &f.files).any(|f| f.id == id);
+                                self.raw.retain(|f| f.source != url && !(f.source == sources::SEARCH && f.files.iter().any(|x| x.id.starts_with("yt:") && has(&x.id))));
                                 self.raw.extend(new);
                                 self.save_index();
                                 self.rebuild();
@@ -694,6 +801,75 @@ impl App {
         }
     }
 
+    // ------------------------------------------------------------------ YouTube-Suche
+
+    fn set_scope(&mut self, online: bool) {
+        self.online = online;
+        self.typing = true;
+    }
+
+    fn ask(&mut self) {
+        let q = self.query.trim().to_string();
+        if q.is_empty() {
+            return;
+        }
+        if youtube::normalize(&q).is_ok() {
+            // ein Link statt eines Suchworts
+            self.link = std::mem::take(&mut self.query);
+            self.go(Screen::Sources);
+            self.add_link();
+            return;
+        }
+        if q == self.asked && !matches!(self.asking, Src::Err(_)) {
+            self.typing &= self.videos.is_empty();
+            return;
+        }
+        self.asked = q.clone();
+        self.asking = Src::Busy("suche auf YouTube".into());
+        self.videos.clear();
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let r = youtube::search(&q);
+            let _ = tx.send(Net::Videos(q, r));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Einen Treffer sofort abspielen. Er landet unter "YouTube-Suche", nicht bei den Quellen.
+    fn listen(&mut self) {
+        let Some(v) = self.videos.get(self.video.sel).cloned() else { return };
+        if !self.by_id.contains_key(&v.key()) {
+            self.raw.push(v.folder());
+            // die letzten 50 reichen
+            let n = self.raw.iter().filter(|f| f.source == sources::SEARCH).count();
+            if let (true, Some(i)) = (n > 50, self.raw.iter().position(|f| f.source == sources::SEARCH)) {
+                self.raw.remove(i);
+            }
+            self.save_index();
+            self.rebuild();
+        }
+        if let Some(t) = self.by_id.get(&v.key()).copied() {
+            self.play(&[t], Some(t));
+        }
+    }
+
+    /// Ist das Video schon über eine Quelle dabei?
+    fn has_video(&self, v: &Video) -> bool {
+        self.set.own_sources.contains(&v.url()) || self.raw.iter().any(|f| f.source != sources::SEARCH && f.files.iter().any(|x| x.id == v.key()))
+    }
+
+    /// Einen Treffer dauerhaft aufnehmen.
+    fn keep_video(&mut self) {
+        let Some(v) = self.videos.get(self.video.sel).cloned() else { return };
+        if self.has_video(&v) {
+            self.say("Ist schon dabei");
+            return;
+        }
+        self.set.own_sources.push(v.url());
+        self.sync(&v.url());
+        self.say(format!("\"{}\" kommt dazu", library::display(&v.title)));
+    }
+
     /// Auswahl aus- oder wieder einblenden.
     fn toggle_hidden(&mut self) {
         let sel: Vec<usize> = match self.screen {
@@ -756,7 +932,14 @@ impl App {
                 self.player.send(Cmd::Shuffle(self.set.shuffle));
                 self.queue_at = usize::MAX;
             }
-            K::Ch('/') | K::F(3) => self.go(Screen::Search),
+            K::Ch('/') | K::F(3) => {
+                self.online = false;
+                self.go(Screen::Search);
+            }
+            K::Ch('y') => {
+                self.online = true;
+                self.go(Screen::Search);
+            }
             K::Ch('t') => self.open_themes(),
             K::Ch('g') => self.go(Screen::Downloads),
             K::Ch('u') => self.go(Screen::Sources),
@@ -770,6 +953,10 @@ impl App {
                 self.say(if self.lsd { "LSD im Kopf – l macht's wieder normal" } else { "wieder nüchtern" });
             }
             K::Ch('h') | K::Ch('?') | K::F(1) => self.popup = Some(Popup::Help),
+            K::Ch('i') => {
+                self.say("Suche nach Updates …");
+                self.look_for_update(true);
+            }
             K::Ch('x') => self.toggle_hidden(),
             K::Ch('X') => {
                 self.show_hidden = !self.show_hidden;
@@ -806,6 +993,19 @@ impl App {
             k => k,
         };
         match &mut self.popup {
+            Some(Popup::Update(rel, up)) => {
+                let (version, up) = (rel.version.clone(), up.clone());
+                if matches!(k, K::Enter | K::Ch('e')) {
+                    self.do_update();
+                } else if up != Up::Loading && matches!(k, K::Esc | K::Ch('q')) {
+                    self.popup = None;
+                } else if up == Up::Ask && k == K::Ch('u') {
+                    self.popup = None;
+                    self.set.skip_version = version;
+                    self.say("Diese Version wird nicht mehr angeboten · I sucht trotzdem");
+                }
+                return;
+            }
             Some(Popup::Help) => {
                 if matches!(k, K::Esc | K::Enter | K::Ch('q' | 'h' | '?' | ' ') | K::F(1)) {
                     self.popup = None;
@@ -865,7 +1065,10 @@ impl App {
                         self.update_search();
                     }
                 }
-                K::Enter | K::Tab | K::Down if !self.found.is_empty() => self.typing = false,
+                K::Tab => self.set_scope(!self.online),
+                K::Enter if self.online => self.ask(),
+                K::Down if self.online => self.typing = self.videos.is_empty(),
+                K::Enter | K::Down if !self.found.is_empty() => self.typing = false,
                 K::Seek(_) | K::Zoom(_) | K::F(_) => {
                     self.global(k);
                 }
@@ -934,7 +1137,17 @@ impl App {
             Screen::Search => {
                 if back || left {
                     self.go_back();
-                } else if matches!(k, K::Ch('/') | K::Tab) || (self.results.sel == 0 && matches!(k, K::Up | K::Ch('w' | 'k'))) {
+                } else if matches!(k, K::Tab) {
+                    self.set_scope(!self.online);
+                } else if self.online && k != K::Ch('/') && !(self.video.sel == 0 && matches!(k, K::Up | K::Ch('w' | 'k'))) {
+                    if select {
+                        self.listen();
+                    } else if right {
+                        self.keep_video();
+                    } else if !self.video.key(k, self.videos.len()) {
+                        self.global(k);
+                    }
+                } else if self.online || k == K::Ch('/') || (self.results.sel == 0 && matches!(k, K::Up | K::Ch('w' | 'k'))) {
                     self.typing = true;
                 } else if select || right {
                     self.activate_result();
@@ -980,7 +1193,7 @@ impl App {
     // ------------------------------------------------------------------ Maus
 
     fn click_at(&mut self, hit: Hit, double: bool) {
-        if self.popup.is_some() && !matches!(hit, Hit::Theme(_) | Hit::Popup | Hit::ClosePopup) {
+        if self.popup.is_some() && !matches!(hit, Hit::Theme(_) | Hit::Popup | Hit::ClosePopup | Hit::Press(_)) {
             return;
         }
         match hit {
@@ -1020,6 +1233,21 @@ impl App {
                     self.activate_result();
                 }
             }
+            Hit::Scope(online) => self.set_scope(online),
+            Hit::Video(i) => {
+                self.typing = false;
+                self.video.sel = i;
+                if double {
+                    self.listen();
+                }
+            }
+            // beim Doppelklick nicht zweimal
+            Hit::Add(i) if !double => {
+                self.typing = false;
+                self.video.sel = i;
+                self.keep_video();
+            }
+            Hit::Add(_) => {}
             Hit::Queue(i) => {
                 self.queue.sel = i;
                 if double {
@@ -1044,6 +1272,8 @@ impl App {
                 }
             }
             Hit::ClosePopup => self.key(K::Esc),
+            Hit::Press(k) if !double => self.key(k),
+            Hit::Press(_) => {}
             Hit::Popup | Hit::Seek | Hit::Vol => {}
             Hit::Toggle => self.player.send(Cmd::Toggle),
             Hit::Next => self.player.send(Cmd::Next),
@@ -1134,6 +1364,7 @@ impl App {
                 Screen::Project if over_tracks => (&mut self.tracks, n_tracks),
                 Screen::Project => (&mut self.albums, n_albums),
                 Screen::Now => (&mut self.queue, self.st.order.len()),
+                Screen::Search if self.online => (&mut self.video, self.videos.len()),
                 Screen::Search => (&mut self.results, self.found.len()),
                 Screen::Sources => (&mut self.sources, n_src),
                 Screen::Downloads => return,
@@ -1323,7 +1554,7 @@ impl eframe::App for App {
             33
         } else if self.th.party {
             60
-        } else if self.st.loading || self.busy().is_some() || self.script.is_some() {
+        } else if self.st.loading || (self.busy().is_some() || matches!(self.asking, Src::Busy(_))) || self.script.is_some() {
             80
         } else {
             400

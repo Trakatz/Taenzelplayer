@@ -76,6 +76,18 @@ fn older_than(p: &Path, days: u64) -> bool {
 }
 
 fn fetch_tool(url: &str, what: &str, sum: &str) -> Result<Vec<u8>, String> {
+    let r = fetch_checked(url, &format!("richte YouTube ein: {what}"), sum);
+    r.map_err(|e| e.replace("richte YouTube ein: ", ""))
+}
+
+/// Herunterladen mit Fortschritt in `status()`, dann die SHA-256-Summe prüfen.
+pub fn fetch_checked(url: &str, what: &str, sum: &str) -> Result<Vec<u8>, String> {
+    let r = load_checked(url, what, sum);
+    STATUS.lock().unwrap().clear();
+    r
+}
+
+fn load_checked(url: &str, what: &str, sum: &str) -> Result<Vec<u8>, String> {
     let fail = |_| format!("{what} lässt sich nicht herunterladen");
     let r = agent().get(url).call().map_err(|_| format!("{what} lässt sich nicht herunterladen"))?;
     let total: usize = r.header("Content-Length").and_then(|s| s.parse().ok()).unwrap_or(0);
@@ -87,7 +99,7 @@ fn fetch_tool(url: &str, what: &str, sum: &str) -> Result<Vec<u8>, String> {
             break;
         }
         v.extend_from_slice(&buf[..n]);
-        *STATUS.lock().unwrap() = format!("richte YouTube ein: {what} {}%", v.len() * 100 / total.max(v.len()));
+        *STATUS.lock().unwrap() = format!("{what} {}%", v.len() * 100 / total.max(v.len()));
     }
     let hash: String = Sha256::digest(&v).iter().map(|b| format!("{b:02x}")).collect();
     if hash != sum {
@@ -120,11 +132,16 @@ fn get_deno(d: &Path) -> Result<(), String> {
     let sum = find_sum(&text(&format!("{DENO}.sha256sum"))?).ok_or("Deno: keine Prüfsumme gefunden")?;
     let zip = d.join("deno.zip");
     std::fs::write(&zip, fetch_tool(DENO, "Deno", &sum)?).map_err(|e| e.to_string())?;
+    unzip(d, "deno.zip", Some("deno.exe"))
+}
+
+/// Entpackt `zip` im Ordner `d` (alles oder nur eine Datei) und löscht es.
+pub fn unzip(d: &Path, zip: &str, only: Option<&str>) -> Result<(), String> {
     // tar.exe gehört zu Windows und kann auch ZIP
     let tar = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or("C:\\Windows".into())).join("System32").join("tar.exe");
-    let ok = quiet(Command::new(tar).arg("-xf").arg("deno.zip").arg("deno.exe").current_dir(d)).status().map(|s| s.success()).unwrap_or(false);
-    let _ = std::fs::remove_file(zip);
-    if ok && d.join("deno.exe").exists() { Ok(()) } else { Err("Deno lässt sich nicht entpacken".into()) }
+    let ok = quiet(Command::new(tar).arg("-xf").arg(zip).args(only).current_dir(d)).status().map(|s| s.success()).unwrap_or(false);
+    let _ = std::fs::remove_file(d.join(zip));
+    if ok { Ok(()) } else { Err(format!("{zip} lässt sich nicht entpacken")) }
 }
 
 /// yt-dlp und Deno holen, falls sie fehlen. YouTube ändert sich oft, deshalb wird yt-dlp wöchentlich erneuert.
@@ -206,9 +223,6 @@ fn explain(stderr: &str) -> YtFail {
 // ------------------------------------------------------------------ Listen
 
 fn json(url: &str) -> Result<Value, String> {
-    // eine nach der anderen, auch bei vielen Quellen
-    static ONE: Mutex<()> = Mutex::new(());
-    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     let _r = TOOLS.read().unwrap_or_else(|e| e.into_inner());
     let o = ytdlp().args(["--flat-playlist", "--no-playlist", "-J", "--playlist-end", &MAX.to_string(), "--", url]).output().map_err(|e| format!("yt-dlp startet nicht: {e}"))?;
     match serde_json::from_slice::<Value>(&o.stdout) {
@@ -287,6 +301,9 @@ fn releases(html: &str) -> Vec<String> {
 /// Liest ein Video, eine Playlist oder einen Kanal (`url` aus `normalize`).
 pub fn crawl(url: &str, progress: impl Fn(String)) -> Result<Vec<RawFolder>, String> {
     setup()?;
+    // eine Quelle nach der anderen, auch wenn es viele sind
+    static ONE: Mutex<()> = Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     progress("lese YouTube".into());
     let v = json(url)?;
     if v["entries"].is_null() {
@@ -322,6 +339,51 @@ pub fn crawl(url: &str, progress: impl Fn(String)) -> Result<Vec<RawFolder>, Str
         out.push(f);
     }
     Ok(out)
+}
+
+// ------------------------------------------------------------------ Suche
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Video {
+    pub id: String,
+    pub title: String,
+    pub channel: String,
+    pub secs: f64,
+    pub views: u64,
+}
+
+impl Video {
+    pub fn url(&self) -> String {
+        format!("https://www.youtube.com/watch?v={}", self.id)
+    }
+
+    pub fn key(&self) -> String {
+        format!("yt:{}", self.id)
+    }
+
+    /// Als Ordner für die Bibliothek, ohne dass der Link eine Quelle wird.
+    pub fn folder(&self) -> RawFolder {
+        let (a, topic) = artist(&self.channel);
+        let v = serde_json::json!({ "id": self.id, "title": self.title });
+        let mut f = folder(if a.is_empty() { "YouTube" } else { a }, SINGLES, &[&v], topic);
+        f.project = Some(crate::sources::SEARCH_NAME.into());
+        f.source = crate::sources::SEARCH.into();
+        f
+    }
+}
+
+fn hits(v: &Value) -> Vec<Video> {
+    let mut list = Vec::new();
+    videos(v, &mut list);
+    list.into_iter()
+        .filter(|v| !matches!(st(v, "live_status"), "is_live" | "is_upcoming"))
+        .map(|v| Video { id: st(v, "id").into(), title: st(v, "title").into(), channel: st(v, "channel").into(), secs: v["duration"].as_f64().unwrap_or(0.0), views: v["view_count"].as_u64().unwrap_or(0) })
+        .collect()
+}
+
+pub fn search(query: &str) -> Result<Vec<Video>, String> {
+    setup()?;
+    Ok(hits(&json(&format!("ytsearch30:{}", query.trim()))?))
 }
 
 // ------------------------------------------------------------------ Dateien
@@ -427,6 +489,15 @@ mod tests {
         assert_eq!(releases(r#"{"id":"OLAK5uy_a-1","x":"OLAK5uy_b"},"OLAK5uy_a-1""#), ["OLAK5uy_a-1", "OLAK5uy_b"]);
         let h = "EFDEB5D780FABA02B4AF2DDDAAAE6B360C188F97F0E43774DF56E0240B7AEADE";
         assert_eq!(find_sum(&format!("Algorithm : SHA256\r\nHash : {h}\r\nPath : C:\\x")), Some(h.to_lowercase()));
+    }
+
+    #[test]
+    fn search_hits() {
+        let v: Value = serde_json::from_str(r#"{"entries":[{"id":"a","title":"A","channel":"X - Topic","duration":65,"view_count":7},{"id":"b","title":"Live","live_status":"is_live"}]}"#).unwrap();
+        let h = hits(&v);
+        assert_eq!(h, [Video { id: "a".into(), title: "A".into(), channel: "X - Topic".into(), secs: 65.0, views: 7 }]);
+        let l = crate::library::build(&[h[0].folder()]);
+        assert_eq!((l.projects[0].name.as_str(), l.albums[0].title.as_str(), l.tracks[0].id.as_str()), ("YouTube-Suche", "X", "yt:a"));
     }
 
     #[test]

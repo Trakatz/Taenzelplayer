@@ -41,6 +41,7 @@ $env:Path = "$env:USERPROFILE\scoop\apps\mingw\current\bin;$env:Path"; $env:CARG
 | `src/library.rs` | macht aus Ordnern (Drive und YouTube) Projekte, Alben und Titel |
 | `src/download.rs` | Download-Warteschlange, Cover aus ID3-Tags |
 | `src/player.rs` | Wiedergabe-Thread (rodio + symphonia) |
+| `src/update.rs` | Update über GitHub-Releases, immer mit Popup |
 | `src/viz.rs` | FFT für das Spektrum |
 | `src/covers.rs`, `src/fonts.rs`, `src/icon.rs`, `src/settings.rs` | Cover-Texturen, Schriften, Symbol, Einstellungen und Pfade |
 | `src/script.rs` | Fernsteuerung für Tests |
@@ -54,9 +55,23 @@ $env:Path = "$env:USERPROFILE\scoop\apps\mingw\current\bin;$env:Path"; $env:CARG
 - Ton kommt als m4a/AAC (Format 140), Opus kann unser Dekoder nicht. ffmpeg wird nicht gebraucht.
 - Im Hintergrund lädt immer nur ein Video auf einmal; bremst YouTube, ist 10 Minuten Pause. yt-dlp wird wöchentlich erneuert, weil YouTube sich oft ändert.
 - `data\index.json` enthält alle Quellen, auch abgeschaltete (`source` je Ordner).
+- Angehörte Suchtreffer liegen in `index.json` unter der Quelle `suche` (höchstens 50) und erscheinen als Projekt "YouTube-Suche".
 - Manche Alben haben kein Bild im Ordner; das Cover kommt dann aus den ID3-Tags, sonst von einem anderen Album des Projekts.
 - Die Wiedergabe läuft im eigenen Thread, weil egui bei minimiertem Fenster nicht zuverlässig zeichnet.
 - Ausgeblendete Titel (`X`) werden weder gezeigt noch gespielt noch geladen.
+
+## Release
+
+Wie bei KavIDE: ein Zip pro Version, dazu Notizen.
+
+1. Version in `Cargo.toml` erhöhen (klein = Patch, groß = Minor).
+2. In der README den einen Abschnitt `## Neu in vX.Y.Z` ersetzen, daraus werden die Release-Notizen.
+3. Tests laufen lassen, committen, pushen.
+4. `.\release.ps1` baut nur das Zip nach `dist\`. `.\release.ps1 -Publish` veröffentlicht es auch als neuestes Release.
+
+Der Updater sucht ein Zip, dessen Name auf `windows-x64.zip` endet, und prüft die SHA-256-Summe, die GitHub dazu nennt. Er sieht nur öffentliche Repos.
+Keine Musik, `data\` oder persönlichen Pfade ins Zip. `build.ps1` ersetzt dafür den Benutzerordner in der .exe durch `~`.
+`TAENZEL_VERSION=0.0.1` täuscht eine alte Version vor, um das Popup zu testen.
 
 ## Testen
 
