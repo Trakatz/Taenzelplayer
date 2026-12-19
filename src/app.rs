@@ -4,18 +4,20 @@ mod draw;
 
 use crate::covers::Covers;
 use crate::download::{Downloader, Job};
-use crate::drive::{self, RawFolder};
+use crate::drive::RawFolder;
 use crate::grid::{Area, Grid, Paint};
 use crate::library::{self, fold, Library};
 use crate::player::{Cmd, Item, Player, State};
 use crate::script::{Script, Step};
 use crate::settings::{data_dir, music_dir, write_atomic, Settings};
+use crate::sources::{self, Source};
 use crate::theme::{themes, Theme};
 use crate::viz::Viz;
+use crate::youtube;
 use egui::{Color32, Event, FontId, Id, Key, Modifiers, Pos2, Sense, TextureHandle, TextureOptions, ViewportCommand};
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::mpsc::{channel, Receiver};
+use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -26,6 +28,7 @@ enum Screen {
     Now,
     Search,
     Downloads,
+    Sources,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -58,6 +61,9 @@ enum Hit {
     Result(usize),
     Queue(usize),
     Theme(usize),
+    Source(usize),
+    /// Eingabefeld für einen Link
+    Link,
     Seek,
     Vol,
     Toggle,
@@ -78,9 +84,18 @@ enum Found {
     Track(usize),
 }
 
+/// Nachricht zu einer Quelle (Kennung, Inhalt).
 enum Net {
-    Progress(usize, usize),
-    Done(Result<Vec<RawFolder>, String>),
+    Progress(String, String),
+    Done(String, Result<Vec<RawFolder>, String>),
+}
+
+/// Zustand einer Quelle.
+#[derive(Clone)]
+enum Src {
+    Busy(String),
+    Ok,
+    Err(String),
 }
 
 enum Popup {
@@ -119,20 +134,24 @@ impl List {
     }
 }
 
-const MENU: [(&str, char); 8] = [("Weiterhören", ' '), ("Alles zufällig", 'z'), ("Suche", '/'), ("Läuft gerade", 'v'), ("Downloads", 'g'), ("Themes", 't'), ("Hilfe", 'h'), ("Beenden", 'q')];
+const MENU: [(&str, char); 9] = [("Weiterhören", ' '), ("Alles zufällig", 'z'), ("Suche", '/'), ("Läuft gerade", 'v'), ("Quellen / YouTube", 'u'), ("Downloads", 'g'), ("Themes", 't'), ("Hilfe", 'h'), ("Beenden", 'q')];
 
 pub struct App {
     set: Settings,
     saved: String,
     th: Theme,
     lib: Arc<Library>,
+    /// Alles Gelesene, auch von abgeschalteten Quellen
     raw: Vec<RawFolder>,
-    /// Drive-ID → Titel
+    /// ID → Titel
     by_id: HashMap<String, usize>,
+    ctx: egui::Context,
+    tx: Sender<Net>,
     net: Receiver<Net>,
-    /// Fortschritt beim Lesen der Ordnerliste
-    sync: Option<(usize, usize)>,
-    sync_err: Option<String>,
+    src: HashMap<String, Src>,
+    sources: List,
+    /// Der Link, der gerade eingetippt wird
+    link: String,
     dl: Downloader,
     player: Player,
     st: State,
@@ -194,20 +213,6 @@ fn noise(ctx: &egui::Context) -> TextureHandle {
     ctx.load_texture("tile", egui::ColorImage { size: [n, n], pixels: px }, TextureOptions::NEAREST_REPEAT)
 }
 
-fn crawl_thread(ctx: egui::Context) -> Receiver<Net> {
-    let (tx, rx) = channel();
-    std::thread::spawn(move || {
-        let tx2 = std::sync::Mutex::new(tx.clone());
-        let r = drive::crawl(|a, b| {
-            let _ = tx2.lock().unwrap().send(Net::Progress(a, b));
-            ctx.request_repaint();
-        });
-        let _ = tx.send(Net::Done(r));
-        ctx.request_repaint();
-    });
-    rx
-}
-
 impl App {
     pub fn new(cc: &eframe::CreationContext, set: Settings) -> App {
         let ctx = &cc.egui_ctx;
@@ -217,15 +222,19 @@ impl App {
         let player = Player::new(dl.clone(), set.volume, set.shuffle, set.repeat);
         let all = themes();
         let th = all.iter().find(|t| t.name == set.theme).unwrap_or(&all[0]).clone();
+        let (tx, net) = channel();
         let mut app = App {
             saved: String::new(),
             th,
             lib: Arc::default(),
             raw: Vec::new(),
             by_id: HashMap::new(),
-            net: crawl_thread(ctx.clone()),
-            sync: Some((0, 0)),
-            sync_err: None,
+            ctx: ctx.clone(),
+            tx,
+            net,
+            src: HashMap::new(),
+            sources: List::default(),
+            link: String::new(),
             dl,
             player,
             st: State::default(),
@@ -270,15 +279,157 @@ impl App {
             set,
         };
         // die zuletzt gelesene Ordnerliste: sofort da, auch ohne Internet
-        if let Some(raw) = std::fs::read(data_dir().join("index.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()) {
-            app.set_library(raw);
+        if let Some(mut raw) = std::fs::read(data_dir().join("index.json")).ok().and_then(|b| serde_json::from_slice::<Vec<RawFolder>>(&b).ok()) {
+            // Listen aus Version 0.1 kannten nur das Archiv
+            for f in raw.iter_mut().filter(|f| f.source.is_empty()) {
+                f.source = sources::ARCHIVE.into();
+            }
+            app.raw = raw;
+            app.rebuild();
         }
+        app.sync_all();
         app
     }
 
-    fn set_library(&mut self, raw: Vec<RawFolder>) {
-        self.lib = Arc::new(library::build(&raw));
-        self.raw = raw;
+    fn all_sources(&self) -> Vec<Source> {
+        sources::all(&self.set)
+    }
+
+    /// Alle eingeschalteten Quellen neu lesen.
+    fn sync_all(&mut self) {
+        for s in self.all_sources().into_iter().filter(|s| s.on) {
+            self.sync(&s.url);
+        }
+    }
+
+    fn sync(&mut self, url: &str) {
+        if matches!(self.src.get(url), Some(Src::Busy(_))) {
+            return;
+        }
+        self.src.insert(url.into(), Src::Busy("wird gelesen".into()));
+        let (tx, ctx, url) = (self.tx.clone(), self.ctx.clone(), url.to_string());
+        std::thread::spawn(move || {
+            let tx2 = std::sync::Mutex::new(tx.clone());
+            let r = sources::crawl(&url, |s| {
+                let _ = tx2.lock().unwrap().send(Net::Progress(url.clone(), s));
+                ctx.request_repaint();
+            });
+            let _ = tx.send(Net::Done(url, r));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Was gerade gelesen wird, für die Anzeige.
+    fn busy(&self) -> Option<String> {
+        let tool = youtube::status();
+        if !tool.is_empty() {
+            return Some(tool);
+        }
+        self.all_sources().iter().find_map(|s| match self.src.get(&s.url) {
+            Some(Src::Busy(t)) => Some(t.clone()),
+            _ => None,
+        })
+    }
+
+    fn source_error(&self) -> Option<String> {
+        self.all_sources().iter().filter(|s| s.on).find_map(|s| match self.src.get(&s.url) {
+            Some(Src::Err(e)) => Some(e.clone()),
+            _ => None,
+        })
+    }
+
+    /// Name einer Quelle; bei eigenen Links aus dem, was darin gefunden wurde.
+    fn source_name(&self, s: &Source) -> String {
+        if !s.name.is_empty() {
+            return s.name.into();
+        }
+        let Some(f) = self.raw.iter().find(|f| f.source == s.url) else { return s.url.clone() };
+        let (p, a) = (f.project.clone().unwrap_or_default(), f.path.last().cloned().unwrap_or_default());
+        let name = match f.files.first() {
+            Some(v) if s.url.contains("/watch?") => format!("{p} – {}", v.name),
+            _ if s.url.contains("/playlist?") && p != a => format!("{p} – {a}"),
+            _ => p,
+        };
+        library::display(&name)
+    }
+
+    fn save_index(&self) {
+        if let Ok(b) = serde_json::to_vec(&self.raw) {
+            write_atomic(&data_dir().join("index.json"), &b);
+        }
+    }
+
+    /// Den eingetippten Link als Quelle aufnehmen.
+    fn add_link(&mut self) {
+        match youtube::normalize(&self.link) {
+            Err(e) => self.complain(e),
+            Ok(url) => {
+                let list = self.all_sources();
+                if let Some(i) = list.iter().position(|s| s.url == url) {
+                    self.sources.sel = i;
+                    self.say("Den Link gibt es schon");
+                } else {
+                    self.sources.sel = list.len();
+                    self.set.own_sources.push(url.clone());
+                    self.say("Link hinzugefügt – wird gelesen");
+                    self.sync(&url);
+                }
+                self.link.clear();
+                self.typing = false;
+            }
+        }
+    }
+
+    fn toggle_source(&mut self) {
+        let list = self.all_sources();
+        let Some(s) = list.get(self.sources.sel) else { return };
+        let name = self.source_name(s);
+        if s.on {
+            self.set.sources_off.insert(s.url.clone());
+            self.say(format!("{name} ist aus"));
+        } else {
+            self.set.sources_off.remove(&s.url);
+            self.say(format!("{name} ist an"));
+            self.sync(&s.url);
+        }
+        self.rebuild();
+    }
+
+    /// Eigene Links entfernen; feste Quellen lassen sich nur abschalten.
+    fn remove_source(&mut self) {
+        let list = self.all_sources();
+        let Some(s) = list.get(self.sources.sel) else { return };
+        if !s.name.is_empty() {
+            self.say("Feste Quelle: Enter schaltet sie aus");
+            return;
+        }
+        let name = self.source_name(s);
+        self.set.own_sources.retain(|u| *u != s.url);
+        self.set.sources_off.remove(&s.url);
+        self.src.remove(&s.url);
+        self.raw.retain(|f| f.source != s.url);
+        self.save_index();
+        self.rebuild();
+        self.say(format!("{name} entfernt · geladene Dateien bleiben in Musik"));
+    }
+
+    /// Bibliothek aus den eingeschalteten Quellen bauen; die Auswahl bleibt, wo sie war.
+    fn rebuild(&mut self) {
+        let project = self.cur_project().map(|p| self.lib.projects[p].name.clone());
+        let album = self.album_rows().get(self.albums.sel).copied().flatten().map(|a| self.lib.albums[a].key.clone());
+        let track = self.track_rows().get(self.tracks.sel).map(|t| self.lib.tracks[*t].id.clone());
+        let on: Vec<RawFolder> = self.all_sources().iter().filter(|s| s.on).flat_map(|s| self.raw.iter().filter(|f| f.source == s.url).cloned()).collect();
+        self.lib = Arc::new(library::build(&on));
+        let i = self.vis_projects().iter().position(|p| Some(&self.lib.projects[*p].name) == project.as_ref());
+        if i.is_none() && self.screen == Screen::Project {
+            self.go_back();
+        }
+        self.back.retain(|b| i.is_some() || *b != Screen::Project);
+        self.projects.sel = i.unwrap_or(0);
+        if let Some(k) = album {
+            self.albums.sel = self.album_rows().iter().position(|a| a.map(|a| self.lib.albums[a].key == k).unwrap_or(false)).unwrap_or(0);
+        }
+        self.tracks.sel = self.track_rows().iter().position(|t| Some(&self.lib.tracks[*t].id) == track.as_ref()).unwrap_or(0);
         self.by_id = self.lib.tracks.iter().enumerate().map(|(i, t)| (t.id.clone(), i)).collect();
         self.update_search();
         self.queue_downloads();
@@ -304,24 +455,34 @@ impl App {
     fn poll_net(&mut self) {
         while let Ok(m) = self.net.try_recv() {
             match m {
-                Net::Progress(a, b) => self.sync = Some((a, b)),
-                Net::Done(Ok(raw)) => {
-                    self.sync = None;
-                    self.sync_err = None;
-                    if raw != self.raw {
-                        if let Ok(b) = serde_json::to_vec(&raw) {
-                            write_atomic(&data_dir().join("index.json"), &b);
-                        }
-                        let first = self.raw.is_empty();
-                        self.set_library(raw);
-                        if !first {
-                            self.say("Archiv aktualisiert – es gibt Neues auf Drive");
-                        }
+                Net::Progress(url, s) => {
+                    if let Some(x @ Src::Busy(_)) = self.src.get_mut(&url) {
+                        *x = Src::Busy(s);
                     }
                 }
-                Net::Done(Err(e)) => {
-                    self.sync = None;
-                    self.sync_err = Some(e);
+                Net::Done(url, r) => {
+                    // inzwischen entfernt?
+                    let Some(s) = self.all_sources().into_iter().find(|s| s.url == url) else { continue };
+                    match r {
+                        Ok(new) => {
+                            self.src.insert(url.clone(), Src::Ok);
+                            let old: Vec<RawFolder> = self.raw.iter().filter(|f| f.source == url).cloned().collect();
+                            if new != old {
+                                self.raw.retain(|f| f.source != url);
+                                self.raw.extend(new);
+                                self.save_index();
+                                self.rebuild();
+                                let name = self.source_name(&s);
+                                self.say(if old.is_empty() { format!("{name} ist da") } else { format!("Neues bei {name}") });
+                            }
+                        }
+                        Err(e) => {
+                            if s.name.is_empty() {
+                                self.complain(format!("{}: {e}", self.source_name(&s)));
+                            }
+                            self.src.insert(url, Src::Err(e));
+                        }
+                    }
                 }
             }
         }
@@ -582,7 +743,7 @@ impl App {
                     self.player.send(Cmd::Volume(0.0));
                 }
             },
-            K::Ch('r') if self.screen != Screen::Downloads => {
+            K::Ch('r') if !matches!(self.screen, Screen::Downloads | Screen::Sources) => {
                 self.set.repeat = (self.set.repeat + 1) % 3;
                 self.player.send(Cmd::Repeat(self.set.repeat));
             }
@@ -594,6 +755,7 @@ impl App {
             K::Ch('/') | K::F(3) => self.go(Screen::Search),
             K::Ch('t') => self.open_themes(),
             K::Ch('g') => self.go(Screen::Downloads),
+            K::Ch('u') => self.go(Screen::Sources),
             K::Ch('v') => if self.screen == Screen::Now { self.go_back() } else { self.go(Screen::Now) },
             K::Ch('c') => {
                 self.set.pixel_cover = !self.set.pixel_cover;
@@ -662,6 +824,22 @@ impl App {
                 return;
             }
             None => {}
+        }
+        if self.typing && self.screen == Screen::Sources {
+            match k {
+                K::Ch(c) => self.link.push(c),
+                K::Bs => {
+                    self.link.pop();
+                }
+                K::Esc if !self.link.is_empty() => self.link.clear(),
+                K::Enter if !self.link.trim().is_empty() => self.add_link(),
+                K::Esc | K::Enter | K::Tab | K::Down => self.typing = false,
+                K::Seek(_) | K::Zoom(_) | K::F(_) => {
+                    self.global(k);
+                }
+                _ => {}
+            }
+            return;
         }
         if self.typing {
             match k {
@@ -760,6 +938,23 @@ impl App {
                     self.global(k);
                 }
             }
+            Screen::Sources => {
+                let n = self.all_sources().len();
+                if back || left {
+                    self.go_back();
+                } else if matches!(k, K::Tab | K::Ch('i')) || (self.sources.sel == 0 && matches!(k, K::Up | K::Ch('w' | 'k'))) {
+                    self.typing = true;
+                } else if select {
+                    self.toggle_source();
+                } else if matches!(k, K::Ch('x')) {
+                    self.remove_source();
+                } else if matches!(k, K::Ch('r')) {
+                    self.sync_all();
+                    self.say("Alle Quellen werden neu gelesen");
+                } else if !self.sources.key(k, n) {
+                    self.global(k);
+                }
+            }
             Screen::Downloads => match k {
                 _ if back || left => self.go_back(),
                 K::Enter | K::Ch('e') => {
@@ -827,6 +1022,14 @@ impl App {
                     self.player.send(Cmd::JumpTo(i));
                 }
             }
+            Hit::Source(i) => {
+                self.typing = false;
+                self.sources.sel = i;
+                if double {
+                    self.toggle_source();
+                }
+            }
+            Hit::Link => self.typing = true,
             Hit::Theme(i) => {
                 if let (Some(t), Some(Popup::Theme(sel, _))) = (themes().get(i), &mut self.popup) {
                     *sel = i;
@@ -920,6 +1123,7 @@ impl App {
             let n_tracks = self.track_rows().len();
             let n_albums = self.album_rows().len();
             let n_proj = self.vis_projects().len();
+            let n_src = self.all_sources().len();
             let over_tracks = self.hits.iter().filter(|(_, h)| matches!(h, Hit::Track(_))).any(|(a, _)| x >= a.x && x < a.x + a.w);
             let (list, n) = match self.screen {
                 Screen::Home => (&mut self.projects, n_proj),
@@ -927,6 +1131,7 @@ impl App {
                 Screen::Project => (&mut self.albums, n_albums),
                 Screen::Now => (&mut self.queue, self.st.order.len()),
                 Screen::Search => (&mut self.results, self.found.len()),
+                Screen::Sources => (&mut self.sources, n_src),
                 Screen::Downloads => return,
             };
             let step = lines.abs().ceil() as usize;
@@ -938,6 +1143,10 @@ impl App {
 
     fn read_input(&mut self, ctx: &egui::Context) -> Vec<K> {
         let mut out = std::mem::take(&mut self.injected);
+        // Strg+V bei den Quellen landet gleich im Eingabefeld
+        if self.screen == Screen::Sources && self.popup.is_none() && ctx.input(|i| i.events.iter().any(|e| matches!(e, Event::Paste(_)))) {
+            self.typing = true;
+        }
         let shots: Vec<(Arc<egui::ColorImage>, String)> = ctx.input(|i| {
             for e in &i.events {
                 match e {
@@ -1110,7 +1319,7 @@ impl eframe::App for App {
             33
         } else if self.th.party {
             60
-        } else if self.st.loading || self.sync.is_some() || self.script.is_some() {
+        } else if self.st.loading || self.busy().is_some() || self.script.is_some() {
             80
         } else {
             400

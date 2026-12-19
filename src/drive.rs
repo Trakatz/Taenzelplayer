@@ -19,6 +19,12 @@ pub struct RawFile {
 pub struct RawFolder {
     pub path: Vec<String>,
     pub files: Vec<RawFile>,
+    /// Steht das Projekt schon fest (YouTube)? Sonst ergibt es sich aus dem Ordnernamen.
+    #[serde(default)]
+    pub project: Option<String>,
+    /// Kennung der Quelle, siehe `sources`.
+    #[serde(default)]
+    pub source: String,
 }
 
 struct Entry {
@@ -130,7 +136,7 @@ fn walk(id: &str, path: Vec<String>, depth: usize, out: &mut Vec<RawFolder>) -> 
         }
     }
     if !files.is_empty() {
-        out.push(RawFolder { path: path.clone(), files });
+        out.push(RawFolder { path: path.clone(), files, project: None, source: String::new() });
     }
     if depth < 4 {
         for s in subs {

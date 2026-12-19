@@ -2,7 +2,8 @@
 
 use crate::drive;
 use crate::settings::music_dir;
-use std::collections::{HashMap, VecDeque};
+use crate::youtube::{self, YtFail};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -48,6 +49,10 @@ struct Q {
     paused: bool,
     /// Google bremst: bis dahin keine Hintergrund-Downloads.
     cooldown: Option<Instant>,
+    /// dasselbe für YouTube
+    yt_cooldown: Option<Instant>,
+    /// Im Hintergrund immer nur ein Video auf einmal, sonst sperrt YouTube.
+    yt_busy: bool,
 }
 
 #[derive(Default)]
@@ -91,9 +96,10 @@ impl Downloader {
                 *s = St::Missing;
             }
         }
+        let mut seen = HashSet::new();
         for (j, have) in jobs.into_iter().zip(have) {
             let k = j.key();
-            if matches!(q.st.get(&k), Some(St::Loading(..))) || prio.contains(&k) {
+            if !seen.insert(k.clone()) || matches!(q.st.get(&k), Some(St::Loading(..))) || prio.contains(&k) {
                 continue;
             }
             if have {
@@ -137,7 +143,8 @@ impl Downloader {
     }
 
     pub fn cooling(&self) -> bool {
-        self.0.q.lock().unwrap().cooldown.map(|c| c > Instant::now()).unwrap_or(false)
+        let q = self.0.q.lock().unwrap();
+        waiting(q.cooldown) || waiting(q.yt_cooldown)
     }
 
     pub fn bytes(&self) -> u64 {
@@ -161,8 +168,17 @@ impl Downloader {
     }
 }
 
+fn waiting(c: Option<Instant>) -> bool {
+    c.map(|c| c > Instant::now()).unwrap_or(false)
+}
+
+/// Ton von YouTube (Vorschaubilder sind harmlos).
+fn is_video(j: &Job) -> bool {
+    j.id.starts_with("yt:")
+}
+
 enum Fail {
-    /// Drosselung durch Google: später nochmal
+    /// Drosselung: später nochmal
     Limit,
     /// Datei ohne Cover: nochmal versuchen bringt nichts
     NoPicture,
@@ -171,6 +187,7 @@ enum Fail {
 
 fn worker(inner: Arc<Inner>, only_prio: bool) {
     loop {
+        let mut slot = false;
         let job = {
             let mut q = inner.q.lock().unwrap();
             loop {
@@ -178,11 +195,13 @@ fn worker(inner: Arc<Inner>, only_prio: bool) {
                     q.st.insert(j.key(), St::Loading(0, 0));
                     break j;
                 }
-                let cooling = q.cooldown.map(|c| c > Instant::now()).unwrap_or(false);
-                if !only_prio && !cooling {
-                    let paused = q.paused;
+                if !only_prio {
+                    let (paused, drive, yt) = (q.paused, !waiting(q.cooldown), !waiting(q.yt_cooldown) && !q.yt_busy);
+                    let free = |j: &Job| (!paused || j.art) && if is_video(j) { yt } else { drive || j.id.starts_with("yt") };
                     // Bilder stehen immer vorn in der Schlange
-                    if let Some(j) = q.bulk.pop_front_if(|j| !paused || j.art) {
+                    if let Some(j) = q.bulk.iter().position(free).and_then(|i| q.bulk.remove(i)) {
+                        slot = is_video(&j);
+                        q.yt_busy |= slot;
                         q.st.insert(j.key(), St::Loading(0, 0));
                         break j;
                     }
@@ -202,8 +221,15 @@ fn worker(inner: Arc<Inner>, only_prio: bool) {
             }
         }
         let mut q = inner.q.lock().unwrap();
+        if slot {
+            q.yt_busy = false;
+        }
         let st = match res {
             Ok(()) => St::Done,
+            Err(Fail::Limit) if is_video(&job) => {
+                q.yt_cooldown = Some(Instant::now() + Duration::from_secs(600));
+                St::Error("YouTube drosselt gerade - später nochmal".into())
+            }
             Err(Fail::Limit) => {
                 q.cooldown = Some(Instant::now() + Duration::from_secs(90));
                 St::Error("Google Drive drosselt gerade - später nochmal".into())
@@ -241,6 +267,20 @@ fn fetch(inner: &Inner, job: &Job, key: &str) -> Result<(), Fail> {
         return Ok(());
     }
     std::fs::create_dir_all(dst.parent().unwrap_or(Path::new("."))).map_err(io)?;
+    if let Some(id) = job.id.strip_prefix("yt:") {
+        let last = std::cell::Cell::new(0);
+        let step = |got: u64, total: u64| {
+            inner.bytes.fetch_add(got.saturating_sub(last.replace(got)), Ordering::Relaxed);
+            inner.q.lock().unwrap().st.insert(key.to_string(), St::Loading(got, total));
+        };
+        return youtube::download(id, &dst, step).map_err(|e| match e {
+            YtFail::Limit => Fail::Limit,
+            YtFail::Other(s) => Fail::Other(s),
+        });
+    }
+    if let Some((kind, id)) = job.id.split_once(':').filter(|k| k.0.starts_with("yt")) {
+        return youtube::thumbnail(id, kind == "ytsq", &dst).map_err(Fail::Other);
+    }
     let resp = get(&job.id, None)?;
     let total: u64 = resp.header("Content-Length").and_then(|s| s.parse().ok()).unwrap_or(0);
     let part = dst.with_extension("part");

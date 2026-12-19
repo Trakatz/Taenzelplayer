@@ -35,6 +35,7 @@ impl App {
             Screen::Now => self.draw_now(ctx, g, body, ratio),
             Screen::Search => self.draw_search(g, body),
             Screen::Downloads => self.draw_downloads(g, body),
+            Screen::Sources => self.draw_sources(g, body),
         }
         self.draw_bar(g);
         // Zeile unter der Maus hervorheben
@@ -200,6 +201,7 @@ impl App {
             Screen::Now => "LÄUFT",
             Screen::Search => "SUCHE",
             Screen::Downloads => "DOWNLOADS",
+            Screen::Sources => "QUELLEN",
         };
         let x = g.put(0, 0, &format!(" ⛧ TÄNZEL  {name} "), th.bg, Some(th.accent), cols);
         if self.screen != Screen::Home {
@@ -213,15 +215,15 @@ impl App {
                     _ => p.clone(),
                 }
             }
-            _ => "Sigfrid68686".into(),
+            _ => count(self.all_sources().iter().filter(|s| s.on).count(), "Quelle", "Quellen"),
         };
         // rechts: was im Hintergrund passiert
         let c = self.dl.counts(self.lib.tracks.iter().map(|t| t.id.as_str()));
-        let (s, col) = if let Some((a, b)) = self.sync.filter(|_| self.lib.tracks.is_empty()) {
-            (format!("lese Drive {a}/{b} "), th.warn)
+        let (s, col) = if let Some(s) = self.busy().filter(|s| self.lib.tracks.is_empty() || s.starts_with("richte")) {
+            (format!("{s} "), th.warn)
         } else if c.loading > 0 {
             (format!("lädt {}/{} ", c.done, c.total), th.warn)
-        } else if let (Some(_), true) = (&self.sync_err, self.lib.tracks.is_empty()) {
+        } else if let (Some(_), true) = (self.source_error(), self.lib.tracks.is_empty()) {
             ("offline ".to_string(), th.err)
         } else {
             (format!("{}/{} geladen ", c.done, c.total), th.dim)
@@ -321,6 +323,8 @@ impl App {
             return;
         }
         let hint = match self.screen {
+            Screen::Sources if self.typing => "YouTube-Link mit Strg+V einfügen · Enter hinzufügen · Esc löschen/zurück",
+            Screen::Sources => "W/S bewegen · Enter an/aus · Tab neuer Link · X entfernen · R neu lesen · Esc zurück",
             _ if self.typing => "tippen zum Suchen · Enter/↓ zu den Treffern · Esc löschen/zurück",
             Screen::Home if self.menu_focus => "W/S bewegen · Enter wählen · Tab/D Projekte · Leertaste Pause · H Hilfe",
             Screen::Home => "W/S bewegen · Enter öffnen · Tab/A Menü · / Suche · T Themes · Leertaste Pause · H Hilfe",
@@ -391,10 +395,10 @@ impl App {
         self.panel(g, a, &format!("Projekte ({})", list.len()), !focus);
         let (ix, iw) = (a.x + 2, a.w.saturating_sub(4));
         if list.is_empty() {
-            let (s, col) = match (&self.sync, &self.sync_err) {
-                (Some((n, m)), _) if *m > 0 => (format!("Lese das Archiv von Google Drive … {n}/{m}"), th.fg),
-                (Some(_), _) => ("Verbinde mit Google Drive …".into(), th.fg),
-                (None, Some(e)) => (format!("Archiv nicht erreichbar: {e}"), th.err),
+            let (s, col) = match (self.busy(), self.source_error()) {
+                (Some(s), _) => (format!("Einen Moment … {s}"), th.fg),
+                (None, Some(e)) => (format!("Nichts erreichbar: {e}"), th.err),
+                _ if self.all_sources().iter().all(|s| !s.on) => ("Alle Quellen sind aus · U öffnet die Quellen".into(), th.dim),
                 _ => ("Alles ausgeblendet · X zeigt Ausgeblendetes".into(), th.dim),
             };
             g.put(ix, y + 2, &s, col, None, ix + iw);
@@ -649,16 +653,16 @@ impl App {
         let mut y = a.y + 2;
         let c = self.dl.counts(lib.tracks.iter().map(|t| t.id.as_str()));
         let im = self.dl.counts(lib.images.iter().map(|i| i.0.as_str()));
-        let (state, col) = if self.sync.is_some() && lib.tracks.is_empty() {
-            ("Lese die Ordnerliste von Google Drive …", th.warn)
+        let (state, col) = if self.busy().is_some() && lib.tracks.is_empty() {
+            ("Die Quellen werden gelesen …", th.warn)
         } else if c.total > 0 && c.done == c.total {
-            ("Das ganze Archiv ist da.", th.ok)
+            ("Alles ist da.", th.ok)
         } else if self.dl.paused() {
             ("Angehalten – es wird nur geladen, was du abspielst. Enter setzt fort.", th.warn)
         } else if self.dl.cooling() {
-            ("Google Drive drosselt – es geht gleich weiter.", th.warn)
+            ("Google drosselt – es geht gleich weiter.", th.warn)
         } else {
-            ("Das Archiv wird im Hintergrund geladen. Abspielen geht sofort. Enter hält an.", th.fg)
+            ("Alles wird im Hintergrund geladen. Abspielen geht sofort. Enter hält an.", th.fg)
         };
         g.put(x, y, state, col, None, max);
         y += 2;
@@ -708,6 +712,55 @@ impl App {
         }
     }
 
+    // ------------------------------------------------------------------ Quellen
+
+    fn draw_sources(&mut self, g: &mut Grid, b: Area) {
+        let th = self.th.clone();
+        let a = Area::new(2, b.y + 1, b.w - 4, 3);
+        self.panel(g, a, "Neuer YouTube-Link", self.typing);
+        self.hits.push((a, Hit::Link));
+        let (x, max) = (a.x + 2, a.x + a.w - 2);
+        if self.link.is_empty() {
+            g.put(x + 2 * usize::from(self.typing), a.y + 1, "Video, Playlist oder Kanal – einfach mit Strg+V einfügen", th.dim, None, max);
+        }
+        // bei langen Links das Ende zeigen
+        let n = self.link.chars().count();
+        let s: String = self.link.chars().skip(n.saturating_sub(max - x - 1)).collect();
+        let e = g.put(x, a.y + 1, &s, th.fg, None, max);
+        if self.typing {
+            g.set(e, a.y + 1, '█', th.accent, None);
+        }
+        let list = self.all_sources();
+        let f = Area::new(2, a.y + 4, b.w - 4, b.h.saturating_sub(6));
+        self.panel(g, f, &format!("Quellen ({})", list.len()), !self.typing);
+        let room = f.h.saturating_sub(2) / 2;
+        self.sources.fit(list.len(), room);
+        for (j, s) in list.iter().enumerate().skip(self.sources.top).take(room) {
+            let r = Area::new(f.x + 2, f.y + 1 + (j - self.sources.top) * 2, f.w.saturating_sub(4), 2);
+            if j == self.sources.sel {
+                self.row_bg(g, r, !self.typing);
+            }
+            let max = r.x + r.w - 1;
+            let (m, mc) = if s.on { ("an", th.ok) } else { ("aus", th.dim) };
+            let rx = g.put_right(max, r.y, m, mc);
+            g.put(r.x + 2, r.y, &self.source_name(s), if s.on { th.fg } else { th.dim }, None, rx - 1);
+            let tracks = || self.raw.iter().filter(|f| f.source == s.url).flat_map(|f| &f.files).filter(|f| library::is_track(f)).count();
+            let (t, col) = match self.src.get(&s.url) {
+                Some(Src::Busy(t)) => (Some(youtube::status()).filter(|y| !y.is_empty() && s.url != sources::ARCHIVE).unwrap_or(t.clone()), th.warn),
+                Some(Src::Err(e)) if s.on => (e.clone(), th.err),
+                _ => (count(tracks(), "Titel", "Titel"), th.dim),
+            };
+            let kind = match (s.name.is_empty(), s.url == sources::ARCHIVE) {
+                (_, true) => "Google Drive, fest dabei",
+                (false, _) => "YouTube, fest dabei",
+                _ => "YouTube, eigener Link",
+            };
+            g.put(r.x + 2, r.y + 1, &format!("{kind} · {t}"), col, None, max);
+            self.hits.push((r, Hit::Source(j)));
+        }
+        self.scrollbar(g, f, self.sources.top, room, list.len());
+    }
+
     // ------------------------------------------------------------------ Popups
 
     fn draw_themes(&mut self, g: &mut Grid, sel: usize) {
@@ -734,7 +787,7 @@ impl App {
 
     fn draw_help(&mut self, g: &mut Grid) {
         let th = self.th.clone();
-        const KEYS: [(&str, &str); 22] = [
+        const KEYS: [(&str, &str); 23] = [
             ("W/S  ↑/↓  J/K", "bewegen"),
             ("A/D  ←/→  Tab", "Bereich wechseln"),
             ("Enter  E", "öffnen / abspielen"),
@@ -748,6 +801,7 @@ impl App {
             ("", ""),
             ("/  Strg+F", "Suche"),
             ("V", "läuft gerade + Spektrum"),
+            ("U", "Quellen: eigene YouTube-Links"),
             ("G", "Downloads"),
             ("T", "Theme wechseln"),
             ("C", "Cover scharf / verpixelt"),

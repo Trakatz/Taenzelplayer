@@ -1,12 +1,27 @@
 # ⛧ Tänzelplayer
 
-MP3-Player in Rust für das öffentliche [Sigfrid68686-Archiv](https://sigfrid68686.neocities.org/) auf Google Drive.
+Musikplayer in Rust für Tänzelcore, Kellersynth und alles, was du von YouTube dazupackst.
 Normales Fenster, innen ein TUI wie in [KavIDE](https://github.com/Trakatz/KavIDE): Tastatur zuerst, Maus geht auch.
 
 `Taenzelplayer.exe` starten → Projekt aussuchen → Album oder Titel → Enter.
 
+## Quellen
+
+`U` öffnet die Quellen. Fest dabei sind:
+
+- **North Brabant Tänzelcorpse** (YouTube), neue Alben erscheinen von selbst
+- das öffentliche [Sigfrid68686-Archiv](https://sigfrid68686.neocities.org/) (Google Drive)
+
+Eigene Musik: dort einen YouTube-Link mit `Strg+V` einfügen und Enter. Es gehen Videos, Playlists und Kanäle (höchstens 300 Videos).
+Ein Link auf ein Video nimmt nur dieses Video, auch wenn es in einer Playlist läuft. Private Videos und solche mit Altersbeschränkung gehen nicht.
+`Enter` schaltet eine Quelle an oder aus, `X` entfernt einen eigenen Link.
+
+Für YouTube holt der Player beim ersten Mal [yt-dlp](https://github.com/yt-dlp/yt-dlp) und [Deno](https://github.com/denoland/deno) nach `data\tools` (rund 70 MB Download, 125 MB auf der Platte) und hält yt-dlp aktuell.
+
+## Gut zu wissen
+
 - Lädt Ordner, Titel und Logos im Hintergrund nach `Musik\` (neben der .exe). Was du abspielst, kommt zuerst dran.
-- Danach läuft alles offline. Beim Start wird nachgesehen, ob es auf Drive Neues gibt.
+- Danach läuft alles offline. Beim Start wird nachgesehen, ob es bei den Quellen Neues gibt.
 - 10 Themes (`T`), Standard ist **Tänzelcore**.
 - Einstellungen und Ordnerliste liegen in `data\`. Der Ordner ist portabel.
 
@@ -23,6 +38,7 @@ Normales Fenster, innen ein TUI wie in [KavIDE](https://github.com/Trakatz/KavID
 | `Z` `R` | Zufall, Wiederholung |
 | `/` | Suche |
 | `V` | läuft gerade, mit Spektrum |
+| `U` | Quellen, eigene YouTube-Links |
 | `G` | Downloads (Enter hält an) |
 | `T` `C` `L` | Theme, Cover verpixeln, LSD |
 | `X`, `Umschalt+X` | ausblenden (wird dann auch nicht geladen), Ausgeblendetes zeigen |
@@ -39,4 +55,4 @@ Maus: Klick wählt, Doppelklick spielt, Mausrad blättert, Fortschritt und Lauts
 Braucht rustup (`stable-x86_64-pc-windows-gnu`) und MinGW (`scoop install mingw`).
 
 Die Fraktur ist [UnifrakturMaguntia](https://github.com/google/fonts/tree/main/ofl/unifrakturmaguntia) (SIL OFL, siehe `assets/`).
-Die Musik gehört Sigfrid und liegt nicht in diesem Repo.
+Die Musik gehört den jeweiligen Künstlern und liegt nicht in diesem Repo. Lade nur, was du laden darfst.

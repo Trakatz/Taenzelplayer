@@ -1,7 +1,7 @@
-//! Macht aus den Drive-Ordnern Projekte → Alben → Titel.
+//! Macht aus den gelesenen Ordnern Projekte → Alben → Titel.
 
-use crate::drive::RawFolder;
-use std::collections::HashSet;
+use crate::drive::{RawFile, RawFolder};
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use unicode_normalization::{char::is_combining_mark, UnicodeNormalization};
 
@@ -18,7 +18,7 @@ pub struct Track {
 
 #[derive(Clone, Debug)]
 pub struct Cover {
-    /// Drive-ID der Bilddatei bzw. des Titels, in dem das Bild steckt.
+    /// ID der Bilddatei bzw. des Titels, in dem das Bild steckt.
     pub id: String,
     pub path: PathBuf,
     pub embedded: bool,
@@ -54,7 +54,8 @@ pub struct Library {
 
 /// Für die Anzeige: 𝐁𝐞𝐫𝐠 → Berg, zusammengesetzte Umlaute, keine losen Akzente.
 pub fn display(s: &str) -> String {
-    let t: String = s.nfkc().filter(|c| !is_combining_mark(*c) && !c.is_control() && *c != '\u{200b}' && *c != '\u{fe0f}').collect();
+    // Hieroglyphen und andere alte Schriften dienen in Kanalnamen nur als Zierde, keine Schrift kann sie zeigen
+    let t: String = s.nfkc().filter(|c| !is_combining_mark(*c) && !c.is_control() && !matches!(*c, '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{fe0f}' | '\u{10000}'..='\u{1cfff}')).collect();
     t.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
@@ -74,6 +75,10 @@ fn is_audio(name: &str, mime: &str) -> bool {
 
 fn is_image(name: &str, mime: &str) -> bool {
     mime.starts_with("image/") || ext_of(name).map(|e| matches!(e.to_lowercase().as_str(), "jpg" | "jpeg" | "jfif" | "png" | "gif" | "webp")).unwrap_or(false)
+}
+
+pub fn is_track(f: &RawFile) -> bool {
+    !is_image(&f.name, &f.mime) && is_audio(&f.name, &f.mime)
 }
 
 /// Ein Name, den Windows als Datei oder Ordner akzeptiert.
@@ -154,11 +159,32 @@ fn split_projects(names: &[String]) -> Vec<(String, String)> {
     out.into_iter().flatten().collect()
 }
 
+/// YouTube-Ordner mit gleichem Projekt und Album zusammenlegen (z. B. mehrere einzelne Videos).
+fn merge(raw: &[RawFolder]) -> Vec<RawFolder> {
+    let mut out: Vec<RawFolder> = Vec::new();
+    for f in raw {
+        match out.iter_mut().find(|o| f.project.is_some() && o.project == f.project && o.path == f.path) {
+            Some(o) => {
+                for x in &f.files {
+                    if !o.files.iter().any(|y| y.id == x.id) {
+                        o.files.push(x.clone());
+                    }
+                }
+            }
+            None => out.push(f.clone()),
+        }
+    }
+    out
+}
+
 pub fn build(raw: &[RawFolder]) -> Library {
     let mut lib = Library::default();
+    let raw = &merge(raw);
+    // dasselbe Video in zwei Listen: nur eine Datei
+    let mut paths: HashMap<String, PathBuf> = HashMap::new();
     let mut tops: Vec<String> = Vec::new();
     for f in raw {
-        if let Some(t) = f.path.first() {
+        if let (Some(t), None) = (f.path.first(), &f.project) {
             let t = display(t);
             if !tops.contains(&t) {
                 tops.push(t);
@@ -167,15 +193,19 @@ pub fn build(raw: &[RawFolder]) -> Library {
     }
     let split = split_projects(&tops);
     for f in raw {
-        let Some(top) = f.path.first().map(|t| display(t)) else { continue };
-        let Some(ti) = tops.iter().position(|t| *t == top) else { continue };
-        let (pname, aname) = &split[ti];
+        let fixed = f.project.as_ref().map(|p| (display(p), f.path.last().map(|a| display(a)).unwrap_or_default()));
+        let youtube = fixed.is_some();
+        let found = || {
+            let top = display(f.path.first()?);
+            split.get(tops.iter().position(|t| *t == top)?).cloned()
+        };
+        let Some((pname, aname)) = &fixed.or_else(found) else { continue };
         let pi = lib.projects.iter().position(|p| p.name == *pname).unwrap_or_else(|| {
             lib.projects.push(Project { name: pname.clone(), albums: Vec::new() });
             lib.projects.len() - 1
         });
-        let (mut title, mut year, mut note) = split_year(aname);
-        if f.path.len() > 1 {
+        let (mut title, mut year, mut note) = if youtube { (aname.clone(), String::new(), String::new()) } else { split_year(aname) };
+        if !youtube && f.path.len() > 1 {
             let sub = display(f.path.last().unwrap());
             let own = strip_project(&sub, pname);
             let (t, y, n) = split_year(own);
@@ -214,6 +244,19 @@ pub fn build(raw: &[RawFolder]) -> Library {
                 let stem = ext_of(&n).map(|e| n[..n.len() - e.len() - 1].to_string()).unwrap_or(n.clone());
                 let score = if fold(&title).contains(&stem) || stem.contains(&fold(&title)) { 2 } else if n.contains("front") || n.contains("cover") { 1 } else { 0 };
                 images.push((file.id.clone(), unique(safe_file(&file.name, ext), &file.id), score));
+            } else if let Some(id) = file.id.strip_prefix("yt:") {
+                // keine Nummern abtrennen und keine Endung suchen: es ist ein Videotitel
+                let name = display(&file.name);
+                let t = strip_project(&name, pname).to_string();
+                tracks.push(Track {
+                    id: file.id.clone(),
+                    key: format!("{} {} {}", fold(&t), fold(pname), fold(&title)),
+                    path: paths.entry(file.id.clone()).or_insert_with(|| dir.join(format!("{} [{id}].m4a", safe_name(&t, 80)))).clone(),
+                    title: t,
+                    no: None,
+                    album: ai,
+                    project: pi,
+                });
             } else if is_audio(&file.name, &file.mime) {
                 let disp = display(&file.name);
                 let stem = ext_of(&disp).map(|e| &disp[..disp.len() - e.len() - 1]).unwrap_or(&disp);
@@ -252,9 +295,9 @@ pub fn build(raw: &[RawFolder]) -> Library {
         lib.projects[pi].albums.push(ai);
         lib.albums.push(Album { key: format!("{} {}", fold(&title), fold(pname)), title, year, note, tracks: (first..first + n).collect(), cover: Some(cover), project: pi });
     }
-    // alphabetisch, "Unreleased" ans Ende
+    // die Hausband zuerst, dann alphabetisch, "Unreleased" ans Ende
     let mut order: Vec<usize> = (0..lib.projects.len()).filter(|i| !lib.projects[*i].albums.is_empty()).collect();
-    order.sort_by_key(|i| (lib.projects[*i].name == "Unreleased", fold(&lib.projects[*i].name)));
+    order.sort_by_key(|i| (lib.projects[*i].name != crate::sources::BUILTIN[0].1, lib.projects[*i].name == "Unreleased", fold(&lib.projects[*i].name)));
     let projects: Vec<Project> = order.iter().map(|i| lib.projects[*i].clone()).collect();
     for t in lib.tracks.iter_mut() {
         t.project = order.iter().position(|i| *i == t.project).unwrap_or(0);
@@ -269,10 +312,9 @@ pub fn build(raw: &[RawFolder]) -> Library {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::drive::RawFile;
 
     fn folder(path: &[&str], files: &[&str]) -> RawFolder {
-        RawFolder { path: path.iter().map(|s| s.to_string()).collect(), files: files.iter().enumerate().map(|(i, n)| RawFile { id: format!("{}-{i}-{n}", path.join("/").len()), name: n.to_string(), mime: String::new() }).collect() }
+        RawFolder { path: path.iter().map(|s| s.to_string()).collect(), files: files.iter().enumerate().map(|(i, n)| RawFile { id: format!("{}-{i}-{n}", path.join("/").len()), name: n.to_string(), mime: String::new() }).collect(), project: None, source: String::new() }
     }
 
     #[test]
@@ -292,6 +334,7 @@ mod tests {
         assert_eq!(split_year("A (Cassette) (2020 - 2021) (Parts)"), ("A (Cassette)".into(), "2020 - 2021".into(), "(Parts)".into()));
         assert_eq!(display("𝐁𝐞𝐫𝐠𝐞̈𝐧𝐨𝐭"), "Bergënot");
         assert_eq!(fold("Tänzel"), "tanzel");
+        assert_eq!(display("𔑟 𝑻𝒂̈𝒏𝒛𝒆𝒍 𓆏"), "Tänzel");
     }
 
     #[test]
@@ -308,6 +351,27 @@ mod tests {
         let b = &l.albums[l.projects[0].albums[1]];
         assert_eq!(b.title, "F · Vinyl Version");
         assert!(b.cover.as_ref().unwrap().embedded);
+    }
+
+    #[test]
+    fn youtube_folders() {
+        let yt = |p: &str, a: &str, ids: &[(&str, &str)]| RawFolder {
+            path: vec!["YouTube".into(), p.into(), a.into()],
+            files: ids.iter().map(|(i, n)| RawFile { id: format!("yt:{i}"), name: n.to_string(), mime: "audio/mp4".into() }).collect(),
+            project: Some(p.into()),
+            source: String::new(),
+        };
+        let l = build(&[
+            yt("Friedhof", "Einzelne Videos", &[("a", "Friedhof - 2 Gräber feat. Ab")]),
+            yt("Friedhof", "Einzelne Videos", &[("b", "86-GRG-1...")]),
+            yt("Mix - 2 (2020)", "Mix - 2 (2020)", &[("a", "Friedhof - 2 Gräber feat. Ab")]),
+            folder(&["Friedhof - B (2020)"], &["1. A.mp3"]),
+        ]);
+        assert_eq!(l.projects.iter().map(|p| (p.name.as_str(), p.albums.len())).collect::<Vec<_>>(), [("Friedhof", 2), ("Mix - 2 (2020)", 1)]);
+        let a = &l.albums[l.projects[0].albums[0]];
+        assert_eq!(a.tracks.iter().map(|t| l.tracks[*t].title.as_str()).collect::<Vec<_>>(), ["2 Gräber feat. Ab", "86-GRG-1..."]);
+        let p: Vec<&PathBuf> = l.tracks.iter().filter(|t| t.id == "yt:a").map(|t| &t.path).collect();
+        assert!(p.len() == 2 && p[0] == p[1] && p[0].ends_with("2 Gräber feat. Ab [a].m4a"));
     }
 
     #[test]

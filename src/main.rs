@@ -1,5 +1,5 @@
 #![windows_subsystem = "windows"]
-//! Tänzelplayer - MP3-Player im TUI-Stil für das Sigfrid68686-Archiv auf Google Drive.
+//! Tänzelplayer - Musikplayer im TUI-Stil: feste Quellen und eigene YouTube-Links.
 
 mod app;
 mod covers;
@@ -12,8 +12,10 @@ mod library;
 mod player;
 mod script;
 mod settings;
+mod sources;
 mod theme;
 mod viz;
+mod youtube;
 
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();

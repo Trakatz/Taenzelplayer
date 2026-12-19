@@ -14,11 +14,15 @@ pub struct Settings {
     pub shuffle: bool,
     /// 0 = aus, 1 = alles, 2 = ein Titel
     pub repeat: u8,
-    /// Das ganze Archiv im Hintergrund laden.
+    /// Alles im Hintergrund laden.
     pub auto_download: bool,
     pub pixel_cover: bool,
-    /// Ausgeblendete Titel (Drive-IDs): werden weder gezeigt, gespielt noch geladen.
+    /// Ausgeblendete Titel (IDs): werden weder gezeigt, gespielt noch geladen.
     pub hidden: BTreeSet<String>,
+    /// Eigene YouTube-Links.
+    pub own_sources: Vec<String>,
+    /// Abgeschaltete Quellen.
+    pub sources_off: BTreeSet<String>,
     pub last_track: String,
     pub last_pos: f64,
     pub window: Option<(f32, f32)>,
@@ -35,6 +39,8 @@ impl Default for Settings {
             auto_download: true,
             pixel_cover: false,
             hidden: BTreeSet::new(),
+            own_sources: Vec::new(),
+            sources_off: BTreeSet::new(),
             last_track: String::new(),
             last_pos: 0.0,
             window: None,
