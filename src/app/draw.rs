@@ -358,10 +358,12 @@ impl App {
             if th.sky && b.w >= 90 {
                 // Mond links, Sonne rechts, dazwischen der Name
                 let h = if b.h >= 32 { 7 } else { 5 };
-                let (w, mid) = (square_cols(h, ratio), b.x + b.w / 2);
+                let mid = b.x + b.w / 2;
+                let wide = |a: Art| square_cols(h, ratio * self.arts.aspect(a));
+                let (wm, ws) = (wide(Art::Moon), wide(Art::Sun));
                 self.headline(g, Area::new(mid - 25, y + (h - 5) / 2, 50, 5), "Tänzelplayer", true);
-                g.figures.push(Figure { area: Area::new(mid - 27 - w, y, w, h), art: Art::Moon, ink: th.glow(self.now / 9.0) });
-                g.figures.push(Figure { area: Area::new(mid + 27, y, w, h), art: Art::Sun((self.now / 12.0).fract() as f32), ink: th.glow(self.now / 9.0 + 0.3) });
+                g.figures.push(Figure { area: Area::new(mid - 27 - wm, y, wm, h), art: Art::Moon, ink: th.glow(self.now / 9.0) });
+                g.figures.push(Figure { area: Area::new(mid + 27, y, ws, h), art: Art::Sun, ink: th.glow(self.now / 9.0 + 0.3) });
                 y += h - 5;
             } else if th.party {
                 self.headline(g, Area::new(b.x + 2, y, b.w - 4, 5), "☽ ⛧  Tänzelplayer  ⛧ ☾", true);

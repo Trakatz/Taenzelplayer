@@ -2,6 +2,7 @@
 
 mod draw;
 
+use crate::art::Arts;
 use crate::covers::Covers;
 use crate::download::{Downloader, Job};
 use crate::drive::RawFolder;
@@ -187,6 +188,7 @@ pub struct App {
     fit: HashMap<char, f32>,
     fit_size: f32,
     tile: TextureHandle,
+    arts: Arts,
     theme_sent: Option<bool>,
     speed: (Instant, u64, f64),
     script: Option<Script>,
@@ -268,6 +270,7 @@ impl App {
             fit: HashMap::new(),
             fit_size: 0.0,
             tile: tile(ctx, &th),
+            arts: Arts::load(ctx),
             th,
             theme_sent: None,
             speed: (Instant::now(), 0, 0.0),
@@ -1292,7 +1295,7 @@ impl eframe::App for App {
 
         let base = self.th.bg;
         let resp = egui::CentralPanel::default().frame(egui::Frame::NONE.fill(base)).show(ctx, |ui| {
-            let mut paint = Paint { origin: o, cw, ch, font, base, tile: self.th.party.then(|| self.tile.id()), lsd: self.lsd.then_some(self.now), fit: &mut self.fit };
+            let mut paint = Paint { origin: o, cw, ch, font, base, tile: self.th.party.then(|| self.tile.id()), lsd: self.lsd.then_some(self.now), arts: &self.arts, fit: &mut self.fit };
             g.paint(ui.painter(), &mut paint);
             ui.interact(screen, Id::new("raster"), Sense::click())
         });

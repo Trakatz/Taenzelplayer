@@ -1,7 +1,7 @@
 //! Das Zeichenraster aus dem KavIDE-TUI: alles wird Zelle für Zelle in einer Monospace-Schrift
 //! gezeichnet, Rahmen und Blöcke exakt auf dem Raster. Dazu kommen Bilder und große Schrift.
 
-use crate::art::{self, Art};
+use crate::art::{Art, Arts};
 use egui::text::{LayoutJob, TextFormat};
 use egui::{Align2, Color32, FontFamily, FontId, Pos2, Rect, Shape, TextureId, Vec2};
 use std::collections::HashMap;
@@ -87,6 +87,7 @@ pub struct Paint<'a> {
     pub tile: Option<TextureId>,
     /// LSD-Modus: Zeit in Sekunden
     pub lsd: Option<f64>,
+    pub arts: &'a Arts,
     /// Verkleinerung für Zeichen, die breiter als ihre Zelle sind
     pub fit: &'a mut HashMap<char, f32>,
 }
@@ -210,6 +211,10 @@ impl Grid {
                     r = r.translate(Vec2::new((t * 1.3 + fy * 0.35).sin() as f32 * cw * 0.5, (t * 2.1 + fx * 0.18).sin() as f32 * ch * 0.22));
                     fg = crate::theme::mix(fg, crate::theme::rainbow(t * 0.12 + fx * 0.012 + fy * 0.03), 0.75);
                 }
+                if matches!(c.ch, MOON | SUN) {
+                    o.arts.draw(p, r.center(), r.height() * 0.95, if c.ch == MOON { Art::Moon } else { Art::Sun }, fg);
+                    continue;
+                }
                 if (c.ch as u32) >= 0x2000 && draw_box_char(p, r, c.ch, fg) {
                     continue;
                 }
@@ -243,7 +248,7 @@ impl Grid {
         }
         for f in self.figures.iter().filter(|f| !hidden(&f.area)) {
             let r = rect(&f.area);
-            art::draw(p, r.center(), r.width().min(r.height()) * 0.45, f.art, f.ink, o.base);
+            o.arts.draw(p, r.center(), r.height().min(r.width() / o.arts.aspect(f.art)), f.art, f.ink);
         }
     }
 }
@@ -328,8 +333,6 @@ fn draw_box_char(p: &egui::Painter, r: Rect, c: char, col: Color32) -> bool {
             let k = [0.25, 0.5, 0.75][(c as u32 - 0x2591) as usize];
             p.rect_filled(r, 0.0, col.gamma_multiply(k));
         }
-        MOON => art::draw(p, r.center(), r.height() * 0.42, Art::Moon, col, col),
-        SUN => art::draw(p, r.center(), r.height() * 0.46, Art::Sun(0.0), col, col),
         PLAY | PAUSE | NEXT | PREV => {
             // etwas größer als eine Zelle, quadratisch um die Mitte
             let s = (r.height() * 0.28).round();
