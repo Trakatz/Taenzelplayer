@@ -1,4 +1,4 @@
-//! Mond und Sonne: die Originalbilder (grün auf schwarz), freigestellt als weiße Maske.
+//! Mond und Sonne: die Originalbilder (grün auf schwarz bzw. schwarz auf weiß), freigestellt als weiße Maske.
 //! Beim Malen bekommt die Maske die Farbe des Themes.
 
 use egui::{Color32, ColorImage, Painter, Pos2, Rect, TextureFilter, TextureHandle, TextureOptions, Vec2};
@@ -12,12 +12,13 @@ pub enum Art {
 
 pub struct Arts([TextureHandle; 2]);
 
-/// Deckkraft aus dem Grün; Weiß (Bildrand) und Schwarz werden durchsichtig.
+/// Deckkraft: auf hellem Grund zählt das Dunkle, auf schwarzem das Grün. Die Ecke oben links ist der Grund.
 fn mask(png: &[u8]) -> GrayImage {
     let img = image::load_from_memory(png).expect("eingebautes Bild").to_rgb8();
+    let light = img.get_pixel(0, 0)[1] > 127;
     let m = GrayImage::from_fn(img.width(), img.height(), |x, y| {
         let p = img.get_pixel(x, y);
-        Luma([p[1].saturating_sub(p[0].max(p[2]))])
+        Luma([if light { 255 - p[1] } else { p[1].saturating_sub(p[0].max(p[2])) }])
     });
     // auf das Motiv zuschneiden
     let on = || m.enumerate_pixels().filter(|(_, _, p)| p[0] > 127);
@@ -67,7 +68,11 @@ mod tests {
         for png in [&include_bytes!("../assets/mond.png")[..], &include_bytes!("../assets/sonne.png")[..]] {
             let m = mask(png);
             let on = m.pixels().filter(|p| p[0] > 200).count() as f32 / m.pixels().len() as f32;
-            assert!((0.3..0.8).contains(&on), "{on}");
+            // ganz im Bild, nichts am Rand abgeschnitten: an jeder Kante liegt nur eine Spitze oder ein Bogen
+            let (w, h) = m.dimensions();
+            let full = |n: u32, f: &dyn Fn(u32) -> u8| (0..n).filter(|i| f(*i) > 200).count() as f32 / (n as f32);
+            assert!(full(w, &|x| m.get_pixel(x, 0)[0]) < 0.3 && full(h, &|y| m.get_pixel(0, y)[0]) < 0.3);
+            assert!((0.25..0.8).contains(&on), "{on}");
         }
     }
 }
