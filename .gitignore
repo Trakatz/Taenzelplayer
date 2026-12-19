@@ -1,0 +1,5 @@
+/target/
+# Musik, Cover und Einstellungen (lädt der Player selbst)
+/Musik/
+/data/
+/Taenzelplayer.exe
